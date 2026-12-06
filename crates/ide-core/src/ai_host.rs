@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ide_ai::context::{fingerprint, ignored_reason};
+use ide_ai::context::{excluded_by, fingerprint, ignored_reason};
 use ide_ai::host::{AiHost, ContextItem, ContextRequest, HostError};
 use ide_ai::permission::WorkspaceScope;
 
@@ -22,6 +22,9 @@ const MAX_LISTED: usize = 200;
 /// Lines either side of top-level code shared in place of a definition.
 const TOP_LEVEL_LINES: u32 = 10;
 const SYNTAX_LIMIT_BYTES: usize = 1024 * 1024;
+/// Largest document parsed for the definition at the caret, on the
+/// caller's thread (a fresh parse of this much is a few milliseconds).
+const SYMBOL_PARSE_BYTES: usize = 256 * 1024;
 /// The window shared for an inline suggestion.
 const INLINE_LINES_BEFORE: usize = 40;
 const INLINE_LINES_AFTER: usize = 10;
@@ -51,6 +54,7 @@ impl AiHost for Ide {
                 let doc = self
                     .document(id)
                     .ok_or_else(|| HostError::Unavailable("the document is closed".into()))?;
+                self.share_path(&doc.path)?;
                 let text = self
                     .selected_text(id)
                     .ok_or_else(|| HostError::Unavailable("select some text first".into()))?;
@@ -76,6 +80,7 @@ impl AiHost for Ide {
                 let doc = self
                     .document(id)
                     .ok_or_else(|| HostError::Unavailable("the document is closed".into()))?;
+                self.share_path(&doc.path)?;
                 let total = u32::try_from(doc.text.len_lines())
                     .unwrap_or(u32::MAX)
                     .max(1);
@@ -88,7 +93,7 @@ impl AiHost for Ide {
                     file_name: Some(doc.file_name()),
                     path: Some(doc.path.clone()),
                     language: self.language_status(id).language,
-                    text: lines_of(&doc.text.text(), first, last),
+                    text: rope_lines(&doc.text, first, last),
                     revision: doc.revision().0,
                     lines: Some((first, last)),
                 })
@@ -98,6 +103,7 @@ impl AiHost for Ide {
                 let doc = self
                     .document(id)
                     .ok_or_else(|| HostError::Unavailable("the document is closed".into()))?;
+                self.share_path(&doc.path)?;
                 let status = self.language_status(id);
                 // The language's grammar, whether or not the background
                 // highlighter has parsed the document yet.
@@ -107,6 +113,25 @@ impl AiHost for Ide {
                     .ok_or_else(|| {
                         HostError::Unavailable("this language has no syntax tree".into())
                     })?;
+                // Parsing runs on the caller's thread: only documents small
+                // enough to parse quickly are parsed (and copied); larger
+                // ones get the lines around the caret, from the rope.
+                if doc.text.len_bytes() > SYMBOL_PARSE_BYTES {
+                    let total = u32::try_from(doc.text.len_lines().max(1)).unwrap_or(u32::MAX);
+                    let line = (*line).clamp(1, total);
+                    let (first, last) = (
+                        line.saturating_sub(TOP_LEVEL_LINES).max(1),
+                        line.saturating_add(TOP_LEVEL_LINES).min(total),
+                    );
+                    return Ok(ContextItem {
+                        file_name: Some(doc.file_name()),
+                        path: Some(doc.path.clone()),
+                        language: status.language,
+                        text: rope_lines(&doc.text, first, last),
+                        revision: doc.revision().0,
+                        lines: Some((first, last)),
+                    });
+                }
                 let text = doc.text.text();
                 // Top-level code (a script, C# top-level statements) has no
                 // enclosing definition: the lines around it stand in.
@@ -138,6 +163,7 @@ impl AiHost for Ide {
                 let doc = self
                     .document(id)
                     .ok_or_else(|| HostError::Unavailable("the document is closed".into()))?;
+                self.share_path(&doc.path)?;
                 if *offset > doc.text.len_chars() {
                     return Err(HostError::Unavailable("the caret moved".into()));
                 }
@@ -180,6 +206,9 @@ impl AiHost for Ide {
                     return Err(HostError::Unavailable(
                         "the task ran in another folder".into(),
                     ));
+                }
+                if let Some(cwd) = &snapshot.cwd {
+                    self.share_path(cwd)?;
                 }
                 Ok(ContextItem {
                     file_name: Some(format!("task: {}", snapshot.task)),
@@ -257,6 +286,25 @@ fn line_number(zero_based: usize) -> u32 {
 }
 
 /// Lines `first..=last` (1-based) of `text`.
+/// Lines `first..=last` (1-based) of a document, copied from the rope
+/// range only rather than the whole text.
+fn rope_lines(text: &ide_text::Document, first: u32, last: u32) -> String {
+    let lines = text.len_lines();
+    let index = |line: u32| usize::try_from(line.saturating_sub(1)).unwrap_or(usize::MAX);
+    let first = index(first).min(lines);
+    let end = index(last).saturating_add(1).min(lines);
+    if first >= end {
+        return String::new();
+    }
+    let start = text.line_to_char(first);
+    let stop = if end < lines {
+        text.line_to_char(end)
+    } else {
+        text.len_chars()
+    };
+    text.slice_to_string(start..stop)
+}
+
 fn lines_of(text: &str, first: u32, last: u32) -> String {
     let skip = usize::try_from(first.saturating_sub(1)).unwrap_or(usize::MAX);
     let take = usize::try_from(last.saturating_sub(first) + 1).unwrap_or(usize::MAX);
@@ -264,6 +312,43 @@ fn lines_of(text: &str, first: u32, last: u32) -> String {
 }
 
 impl Ide {
+    /// Whether content at `path` may be shared: inside the open folder and
+    /// the nearest sharing decision for it (a restricted nested folder
+    /// included) allows it.
+    ///
+    /// This is the one outbound path policy: chat, inline, attached files,
+    /// diagnostics, search results, task results and agent tools all ask
+    /// it. Built-in ignored and secret-file names are refused, and so is
+    /// anything the user's `[ai] exclude` patterns match, whichever way the
+    /// path is spelled (both rules compare names case-insensitively).
+    pub(crate) fn share_path(&self, path: &Path) -> Result<(), HostError> {
+        self.scope_check(Permission::ExternalSharing)
+            .ok_or(HostError::NoWorkspace)?
+            .allows_path(path)
+            .map_err(HostError::Denied)?;
+        match self.relative_display(path) {
+            Some(relative) => self
+                .ai_exclusion(&relative)
+                .map_or(Ok(()), |reason| Err(HostError::Unavailable(reason))),
+            None => Ok(()),
+        }
+    }
+
+    /// Why a workspace-relative path is excluded from AI by name: the
+    /// built-in rules, then the user's `[ai] exclude` patterns.
+    pub(crate) fn ai_exclusion(&self, relative: &str) -> Option<String> {
+        if let Some(reason) = ignored_reason(relative) {
+            return Some(reason.into());
+        }
+        let patterns = self
+            .settings()
+            .ai
+            .as_ref()
+            .map_or(&[][..], |ai| ai.exclude.as_slice());
+        excluded_by(patterns, relative)
+            .map(|pattern| format!("excluded from AI by the `{pattern}` setting"))
+    }
+
     fn workspace_root(&self) -> Result<PathBuf, HostError> {
         self.workspace()
             .map(|w| w.root().to_path_buf())
@@ -283,44 +368,51 @@ impl Ide {
         )
     }
 
-    /// An attached file: resolved to its canonical path, which must stay
-    /// inside the canonical workspace root (a link that leads outside is
-    /// refused); ignored and secret files are refused before reading.
+    /// An attached file, read through the workspace-anchored reader: the
+    /// path is resolved lexically inside the workspace, no component may
+    /// be a link, only regular files are read and at most
+    /// `MAX_FILE_BYTES` bytes. Ignored and secret files are refused before
+    /// anything is opened. An open document at that path is shared as
+    /// edited, with its revision.
     fn file_context(&self, path: &Path) -> Result<ContextItem, HostError> {
         let root = self.workspace_root()?;
-        let canonical_root = std::fs::canonicalize(&root)
+        let files = crate::workspace_fs::WorkspaceFs::open(&root)
             .map_err(|e| HostError::Unavailable(format!("the folder cannot be read: {e}")))?;
-        let requested = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            root.join(path)
-        };
-        let canonical = std::fs::canonicalize(&requested)
-            .map_err(|_| HostError::Unavailable("the file does not exist".into()))?;
-        let relative = canonical.strip_prefix(&canonical_root).map_err(|_| {
-            HostError::Unavailable("outside the workspace (or a link that leads outside it)".into())
-        })?;
-        let shown = relative
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        // Both the name asked for and the file it resolves to are checked.
-        let asked = requested
-            .strip_prefix(&root)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"));
-        if let Some(reason) =
-            ignored_reason(&shown).or_else(|| asked.as_deref().and_then(ignored_reason))
-        {
-            return Err(HostError::Unavailable(reason.into()));
+        let rel = files
+            .relative(path)
+            .map_err(|_| HostError::Unavailable("outside the workspace".into()))?;
+        let shown = rel.display();
+        if let Some(reason) = self.ai_exclusion(&shown) {
+            return Err(HostError::Unavailable(reason));
         }
-        let inside = root.join(relative);
-        // An open document is shared as edited, with its revision.
-        if let Some(doc) = self
-            .documents()
-            .find(|d| std::fs::canonicalize(&d.path).ok().as_deref() == Some(canonical.as_path()))
-        {
+        let inside = files.join(&rel);
+        self.share_path(&inside)?;
+        let unavailable = |e: crate::workspace_fs::AccessError| match e {
+            crate::workspace_fs::AccessError::Link => HostError::Unavailable(
+                "a link, which is never followed (it could lead outside the workspace)".into(),
+            ),
+            crate::workspace_fs::AccessError::NotFound => {
+                HostError::Unavailable("the file does not exist".into())
+            }
+            crate::workspace_fs::AccessError::TooLarge { .. } => {
+                HostError::Unavailable(format!("larger than {} KiB", MAX_FILE_BYTES / 1024))
+            }
+            other => HostError::Unavailable(format!("cannot read the file: {other}")),
+        };
+        // An open document is shared as edited, but only under the exact
+        // path it was opened with (documents hold canonical paths), and
+        // only while that path is still reachable without links: a buffer
+        // is never shared under an alias, nor once its file became a link.
+        if let Some(doc) = self.documents().find(|d| d.path == inside) {
+            files.check_file(&rel).map_err(unavailable)?;
+            // The same bound as a file read from disk, checked before the
+            // buffer is copied.
+            if doc.text.len_bytes() as u64 > MAX_FILE_BYTES {
+                return Err(HostError::Unavailable(format!(
+                    "larger than {} KiB",
+                    MAX_FILE_BYTES / 1024
+                )));
+            }
             return Ok(ContextItem {
                 file_name: Some(doc.file_name()),
                 path: Some(inside),
@@ -330,27 +422,14 @@ impl Ide {
                 lines: None,
             });
         }
-        let metadata = std::fs::metadata(&canonical)
-            .map_err(|e| HostError::Unavailable(format!("cannot read the file: {e}")))?;
-        if !metadata.is_file() {
-            return Err(HostError::Unavailable("not a file".into()));
-        }
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err(HostError::Unavailable(format!(
-                "larger than {} KiB",
-                MAX_FILE_BYTES / 1024
-            )));
-        }
-        let bytes = std::fs::read(&canonical)
-            .map_err(|e| HostError::Unavailable(format!("cannot read the file: {e}")))?;
+        let limit = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX);
+        let bytes = files.read(&rel, limit, &|| false).map_err(unavailable)?;
         let text = String::from_utf8(bytes)
             .map_err(|_| HostError::Unavailable("not a text file".into()))?;
         Ok(ContextItem {
-            file_name: canonical
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned()),
-            path: Some(inside),
-            language: self.languages().detect(&canonical).id.as_str().to_owned(),
+            file_name: rel.file_name().map(|n| n.to_string_lossy().into_owned()),
+            path: Some(inside.clone()),
+            language: self.languages().detect(&inside).id.as_str().to_owned(),
             revision: fingerprint(&text),
             text,
             lines: None,
@@ -375,7 +454,7 @@ impl Ide {
             let Some(shown) = self.relative_display(&file.path) else {
                 continue;
             };
-            if ignored_reason(&shown).is_some() {
+            if ignored_reason(&shown).is_some() || self.share_path(&file.path).is_err() {
                 continue;
             }
             for problem in &file.problems {
@@ -434,7 +513,10 @@ impl Ide {
             let Some(shown) = self.relative_display(&hit.path) else {
                 continue;
             };
-            if ignored_reason(&shown).is_some() || listed >= MAX_LISTED {
+            if ignored_reason(&shown).is_some()
+                || listed >= MAX_LISTED
+                || self.share_path(&hit.path).is_err()
+            {
                 continue;
             }
             listed += 1;
@@ -535,7 +617,7 @@ impl Ide {
                     .unwrap_or_else(|| "(outside the workspace)".into());
                 let _ = writeln!(
                     text,
-                    "\nPredicted (computed by Axiom from the source and the observed values; \
+                    "\nPredicted (computed by Sorite from the source and the observed values; \
                      deterministic, not observed):"
                 );
                 let _ = writeln!(text, "  in {shown}: {}", predicted_end(&result.end));
@@ -585,6 +667,10 @@ impl Ide {
         };
         let mut out = String::new();
         for project in &report.projects {
+            // Projects in folders where sharing is off are left out.
+            if self.share_path(&project.root).is_err() {
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "Project {} ({}) at {}",

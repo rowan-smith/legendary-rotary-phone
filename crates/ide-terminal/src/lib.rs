@@ -9,8 +9,15 @@
 //!
 //! Background threads read output, write input and wait for the exit; none
 //! of them block the caller, and a waker is called when there is something
-//! new to draw. Dropping a terminal kills its process and closes the
-//! pseudo-terminal, which hangs up the shell's session.
+//! new to draw.
+//!
+//! The shell leads a new session, owned through
+//! [`ide_process::session::SessionTree`]: closing (or dropping) a terminal
+//! kills the shell's process group at once, and when the shell has exited,
+//! for whatever reason, whatever is left of its session is removed (on
+//! Linux every process of the session, including background and `nohup`
+//! jobs; elsewhere see that module for the limits) before the shell is
+//! reaped. Processes that start their own session escape, as daemons do.
 //!
 //! The caller decides whether a terminal may be opened (workspace trust);
 //! this crate never opens one by itself.
@@ -22,7 +29,8 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use ide_process::session::{Reaped, SessionTree};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 /// Limits of one terminal.
 #[derive(Debug, Clone)]
@@ -132,6 +140,14 @@ struct Shared {
     parser: Mutex<vt100::Parser<Callbacks>>,
     exit: Mutex<Option<TerminalExit>>,
     killed: std::sync::atomic::AtomicBool,
+    tree: SessionTree,
+    reaped: Reaped,
+    /// Inputs queued or being written.
+    pending: std::sync::atomic::AtomicUsize,
+    /// The pseudo-terminal's slave device (Unix), for draining input
+    /// nobody will read once the program has exited.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    tty: Option<PathBuf>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -143,7 +159,6 @@ pub struct Terminal {
     shared: Arc<Shared>,
     input: SyncSender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
     program: String,
     limits: TerminalLimits,
     pid: Option<u32>,
@@ -259,19 +274,22 @@ impl Terminal {
         // The child has its own copy; keeping ours would hide the hang-up.
         drop(pty.slave);
         let pid = child.process_id();
-        let killer = child.clone_killer();
         let spawn_error = |e: std::io::Error| TerminalError::Spawn {
             program: program_text.clone(),
             message: e.to_string(),
         };
-        let mut reader = pty
-            .master
-            .try_clone_reader()
-            .map_err(|e| spawn_error(std::io::Error::other(e.to_string())))?;
-        let mut writer = pty
-            .master
-            .take_writer()
-            .map_err(|e| spawn_error(std::io::Error::other(e.to_string())))?;
+        // Own the session before anything else can fail; without that the
+        // shell is not started (fail closed).
+        let tree = match adopt(pid, &*child) {
+            Ok(tree) => tree,
+            Err(err) => {
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(spawn_error(err));
+            }
+        };
         let shared = Arc::new(Shared {
             parser: Mutex::new(vt100::Parser::new_with_callbacks(
                 rows,
@@ -281,22 +299,84 @@ impl Terminal {
             )),
             exit: Mutex::new(None),
             killed: std::sync::atomic::AtomicBool::new(false),
+            tree,
+            reaped: Reaped::default(),
+            pending: std::sync::atomic::AtomicUsize::new(0),
+            tty: tty_name(&*pty.master),
         });
+        // From here on, the wait thread owns the child. It is started first,
+        // so a later failure only has to kill the session: the wait thread
+        // then reaps the shell and clears up.
+        {
+            let owner = Arc::clone(&shared);
+            let waker = Arc::clone(&waker);
+            let started = spawn_thread("terminal-wait", move || {
+                let status = owner.tree.wait_and_reap(&owner.reaped, || child.wait());
+                // Input nobody reads any more would hold the writer thread
+                // in a blocked write forever: discard it.
+                drain_input(&owner);
+                let killed = owner.killed.load(std::sync::atomic::Ordering::SeqCst);
+                *lock(&owner.exit) = Some(match status {
+                    Ok(status) => TerminalExit {
+                        code: status.exit_code(),
+                        success: status.success(),
+                        killed,
+                    },
+                    Err(_) => TerminalExit {
+                        code: 1,
+                        success: false,
+                        killed,
+                    },
+                });
+                waker();
+            });
+            if let Err(err) = started {
+                // No thread to reap it: kill the session; the zombie is
+                // reaped when the IDE exits.
+                shared.reaped.while_unreaped(|| {
+                    shared.tree.kill_all();
+                });
+                return Err(spawn_error(err));
+            }
+        }
+        let fail = |err: TerminalError| {
+            shared
+                .killed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            shared.reaped.while_unreaped(|| shared.tree.kill_leader());
+            err
+        };
+        let mut reader = pty
+            .master
+            .try_clone_reader()
+            .map_err(|e| fail(spawn_error(std::io::Error::other(e.to_string()))))?;
+        let mut writer = pty
+            .master
+            .take_writer()
+            .map_err(|e| fail(spawn_error(std::io::Error::other(e.to_string()))))?;
 
         // Input: a bounded queue, written in order.
         let (input, inbox) = std::sync::mpsc::sync_channel::<Vec<u8>>(spec.limits.input_queue);
+        let writing = Arc::clone(&shared);
         spawn_thread("terminal-write", move || {
+            let done = || {
+                writing
+                    .pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            };
             for bytes in inbox {
-                if writer
-                    .write_all(&bytes)
-                    .and_then(|()| writer.flush())
-                    .is_err()
-                {
+                let written = writer.write_all(&bytes).and_then(|()| writer.flush());
+                done();
+                if written.is_err() {
                     break;
                 }
             }
+            // Whatever is still queued will never be written.
+            writing
+                .pending
+                .store(0, std::sync::atomic::Ordering::SeqCst);
         })
-        .map_err(spawn_error)?;
+        .map_err(|e| fail(spawn_error(e)))?;
         // Output: parse as it comes, wake at most every 16 ms while busy.
         {
             let shared = Arc::clone(&shared);
@@ -338,36 +418,13 @@ impl Terminal {
                 }
                 waker();
             })
-            .map_err(spawn_error)?;
-        }
-        // Exit.
-        {
-            let shared = Arc::clone(&shared);
-            spawn_thread("terminal-wait", move || {
-                let status = child.wait();
-                let killed = shared.killed.load(std::sync::atomic::Ordering::SeqCst);
-                *lock(&shared.exit) = Some(match status {
-                    Ok(status) => TerminalExit {
-                        code: status.exit_code(),
-                        success: status.success(),
-                        killed,
-                    },
-                    Err(_) => TerminalExit {
-                        code: 1,
-                        success: false,
-                        killed,
-                    },
-                });
-                waker();
-            })
-            .map_err(spawn_error)?;
+            .map_err(|e| fail(spawn_error(e)))?;
         }
         log::info!("terminal started: {program_text}");
         Ok(Self {
             shared,
             input,
             master: pty.master,
-            killer,
             program: program_text,
             limits: spec.limits,
             pid,
@@ -392,10 +449,16 @@ impl Terminal {
         if self.exit().is_some() {
             return Err(TerminalError::Exited);
         }
+        let pending = &self.shared.pending;
+        pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let refused = |err| {
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Err(err)
+        };
         match self.input.try_send(bytes.to_vec()) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(TerminalError::InputFull),
-            Err(TrySendError::Disconnected(_)) => Err(TerminalError::Exited),
+            Err(TrySendError::Full(_)) => refused(TerminalError::InputFull),
+            Err(TrySendError::Disconnected(_)) => refused(TerminalError::Exited),
         }
     }
 
@@ -467,17 +530,86 @@ impl Terminal {
         lock(&self.shared.exit).clone()
     }
 
-    /// Kill the program. Does not wait.
+    /// Kill the program and its process group now; the rest of its
+    /// session is removed by the wait thread once the shell has exited.
+    /// Sends signals only, never waits.
     pub fn kill(&mut self) {
-        if self.exit().is_none() {
-            self.shared
+        let shared = &self.shared;
+        shared.reaped.while_unreaped(|| {
+            shared
                 .killed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Err(err) = self.killer.kill() {
-                log::debug!("terminal kill: {err}");
-            }
-        }
+            shared.tree.kill_leader();
+        });
     }
+}
+
+#[cfg(unix)]
+fn tty_name(master: &(dyn MasterPty + Send)) -> Option<PathBuf> {
+    master.tty_name()
+}
+
+#[cfg(not(unix))]
+fn tty_name(_master: &(dyn MasterPty + Send)) -> Option<PathBuf> {
+    None
+}
+
+/// After the program and its session are gone, read and discard input
+/// still waiting in the pseudo-terminal so a write blocked on it returns,
+/// until nothing is pending (bounded in time). Unix only: on Windows
+/// closing the pseudo console ends the write.
+#[cfg(unix)]
+fn drain_input(shared: &Shared) {
+    use rustix::fs::{Mode, OFlags};
+    use std::sync::atomic::Ordering;
+    if shared.pending.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let Some(tty) = &shared.tty else { return };
+    let Ok(fd) = rustix::fs::open(
+        tty,
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut buf = vec![0u8; 16 * 1024];
+    while shared.pending.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        let _ = rustix::termios::tcflush(&fd, rustix::termios::QueueSelector::IFlush);
+        while matches!(rustix::io::read(&fd, &mut buf), Ok(n) if n > 0) {}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(not(unix))]
+fn drain_input(_shared: &Shared) {}
+
+#[cfg(unix)]
+fn adopt(
+    pid: Option<u32>,
+    _child: &(dyn portable_pty::Child + Send + Sync),
+) -> std::io::Result<SessionTree> {
+    SessionTree::adopt(pid.ok_or_else(|| std::io::Error::other("no process id"))?)
+}
+
+#[cfg(windows)]
+fn adopt(
+    pid: Option<u32>,
+    child: &(dyn portable_pty::Child + Send + Sync),
+) -> std::io::Result<SessionTree> {
+    let handle = child
+        .as_raw_handle()
+        .ok_or_else(|| std::io::Error::other("no process handle"))?;
+    SessionTree::adopt(pid.unwrap_or(0), handle)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn adopt(
+    pid: Option<u32>,
+    _child: &(dyn portable_pty::Child + Send + Sync),
+) -> std::io::Result<SessionTree> {
+    SessionTree::adopt(pid.unwrap_or(0))
 }
 
 impl Drop for Terminal {

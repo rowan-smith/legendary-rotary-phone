@@ -102,7 +102,7 @@ A syntax tree costs roughly 40 bytes per source byte, which set the 1 MiB syntax
 
 Measured on 2026-12-06 with `axiom-perf --polyglot fixtures/polyglot --iterations 20` (release build) on the same kind of VM as above, plus the desktop hooks under Xvfb. These numbers are advisory: nothing in CI or release compares against them.
 
-**Workload and scope.** The committed polyglot fixture: a two-crate Cargo workspace, a three-project .NET solution, a src-layout Python package. Each language is measured alone in a fresh copy (open one file, wait for its server, type during activation, let it settle for 15 s, let it stop after a 2 s idle grace, reopen), then all three together. Memory is the whole process tree (Axiom plus every server it owns), RSS and PSS from `/proc`. Activation is "open file to server running", which is the handshake, not indexing finished. Single-sample rows were measured once per run; two full runs agreed within the spread noted.
+**Workload and scope.** The committed polyglot fixture: a two-crate Cargo workspace, a three-project .NET solution, a src-layout Python package. Each language is measured alone in a fresh copy (open one file, wait for its server, type during activation, let it settle for 15 s, let it stop after a 2 s idle grace, reopen), then all three together. Memory is the whole process tree (Sorite plus every server it owns), RSS and PSS from `/proc`. Activation is "open file to server running", which is the handshake, not indexing finished. Single-sample rows were measured once per run; two full runs agreed within the spread noted.
 
 **Tools.** rust-analyzer 1.97.0, csharp-ls 0.28.0 on .NET SDK 10.0.115, Pyright 1.1.414 on Python 3.13, lldb-dap 18.1.3, debugpy 1.8.22. netcoredbg could not be installed, so the C# debugger is not measured.
 
@@ -123,7 +123,7 @@ Measured on 2026-12-06 with `axiom-perf --polyglot fixtures/polyglot --iteration
 | Keystroke handled while an answer streams | 103 | 0.043 ms | 0.081 ms max |
 | AI cancel to terminal event | 10 | 0.082 ms | 0.089 ms |
 
-The debugger rows are mostly the adapters' own time: debugpy answers a step in about 180 ms, and the prediction waits for the stop's stack and variables before Axiom's interpreter runs (well under 1 ms of the total). AI rows use a local server that answers at once, so they are Axiom's overhead only, without network or inference.
+The debugger rows are mostly the adapters' own time: debugpy answers a step in about 180 ms, and the prediction waits for the stop's stack and variables before Sorite's interpreter runs (well under 1 ms of the total). AI rows use a local server that answers at once, so they are Sorite's overhead only, without network or inference.
 
 **Memory (process tree, settled):**
 
@@ -150,7 +150,7 @@ Warm startup is about 20 ms faster than the baseline and uses about 3 MiB more. 
 
 ## Findings turned into tickets
 
-- Opening a file near the syntax limit blocked the UI for about 0.1 s (initial parse on the UI thread). Phase 2 task 005 moved reading and parsing off the UI thread; not yet re-measured.
+- Opening a file near the syntax limit blocked the UI for about 0.1 s (initial parse on the UI thread). Phase 2 task 005 moved reading and parsing to the background and syntax workers; re-measured in the [hardening spot check](#hardening-spot-check-2026-12-06) (2.3 ms on the UI thread to open 900 KB).
 - Files over 1 MiB lose highlighting; background or viewport-limited parsing would lift the limit.
 - Memory freed after closing documents is not returned to the OS.
 - No measurements yet on macOS, Windows or real GPUs.
@@ -160,3 +160,21 @@ See the [backlog](./roadmap/backlog.md).
 ## Release assessments
 
 Performance budgets are engineering targets, not automated acceptance thresholds. Prepare a human-reviewed assessment before release. Benchmark results and benchmark job status must not block merges, CI, deployments or releases. See the [testing and CI strategy](./testing/ci-strategy.md).
+
+## Hardening spot check (2026-12-06)
+
+Re-measured after the Phase 2 hardening changes (task 009) in the same kind of container, release build, Xvfb with llvmpipe. Advisory only; nothing in CI or release compares against these numbers. macOS and Windows were not measured.
+
+| Measurement | n | Result |
+|---|---|---|
+| Desktop first frame presented, first run / warm runs | 1 / 5 | 463.5 ms / 89.5–114.3 ms |
+| Desktop UI built, warm runs | 5 | 58–80 ms |
+| Desktop idle with one file open, RSS | 4 | 122–127 MiB; frames stop after start-up (same count after 2 s and 8 s idle) |
+| `axiom-perf`: agent `list_files` / no-match `search_text` (median) | 30 | 0.96 ms / 22.6 ms |
+| `axiom-perf`: open 900 KB Rust file, keystroke reparse (median) | 30 | 2.3 ms / 5.7 ms |
+| `axiom-perf`: fake language server, open to running (median) | 30 | 3.7 ms |
+| Core RSS: sample files open / after agent listing and search | 1 | 22.8 MiB / about 70 MiB (one-time, not growing over 3–90 iterations) |
+| Release binaries: `axiom` / `axiom-perf` | — | 131.5 MB / 60.9 MB (with debug info) |
+
+The 900 KB open is now measured to the document being usable; its full parse runs on the syntax worker, so it is not comparable with the 113 ms row above. The first-run startup was not preceded by dropping the page cache, so it is a first run in this container, not a controlled cold start.
+

@@ -4,11 +4,11 @@ title: Language setup and capabilities
 
 # Language setup and capabilities
 
-Axiom edits any text file. For Rust, C# and Python it also talks to tools **you install**: a language server, the build tool and a debug adapter. Axiom never downloads or installs them, and starts them only in a [trusted folder](../architecture/security.md) when a file of that language is open.
+Sorite edits any text file. For Rust, C# and Python it also talks to tools **you install**: a language server, the build tool and a debug adapter. Sorite never downloads or installs them, and starts them only in a [trusted folder](../architecture/security.md) when a file of that language is open.
 
 ## What to install
 
-These are the versions Axiom is tested with. Newer versions usually work but are not verified.
+These are the versions Sorite is tested with. Newer versions usually work but are not verified.
 
 | Language | Language server | Build and test | Debug adapter |
 |---|---|---|---|
@@ -16,7 +16,7 @@ These are the versions Axiom is tested with. Newer versions usually work but are
 | C# | csharp-ls 0.28.0 (`dotnet tool install -g csharp-ls --version 0.28.0`) | .NET SDK 10 (`dotnet`) | netcoredbg 3.1.3 |
 | Python | Pyright 1.1.414 (`pyright-langserver` on `PATH`) | Python 3.13 with pytest 9.1.1, or `unittest` | debugpy 1.8.22, installed in the interpreter you run |
 
-All of these are free software under permissive licences (MIT, Apache-2.0, or Apache-2.0 with LLVM exception for LLDB). They run as separate processes; none is linked into Axiom.
+All of these are free software under permissive licences (MIT, Apache-2.0, or Apache-2.0 with LLVM exception for LLDB). They run as separate processes; none is linked into Sorite.
 
 :::tip
 

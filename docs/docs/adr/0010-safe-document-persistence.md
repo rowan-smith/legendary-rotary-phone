@@ -1,6 +1,6 @@
 # 0010: Safe document persistence
 
-- Status: Proposed (implemented in Phase 2, task 001)
+- Status: Proposed (implemented in Phase 2, task 001; publication protocol amended by hardening task 002)
 - Date: 2026-12-05
 
 ## Context
@@ -15,6 +15,33 @@ The MVP saved through a predictable temporary name with `File::create`, which fo
 - **Acknowledged versions.** A save may replace the last loaded or saved version, a missing file, or one exact external version the user acknowledged.
 - **Atomic publish** from an exclusively created random temporary file with copied permissions (and owner/group on Unix, failing closed). Linux uses `renameat2(RENAME_EXCHANGE)` and verifies the displaced file; other platforms recheck metadata then rename. No remove-then-rename fallback.
 
+### Publication protocol (hardening 002)
+
+The original exchange rolled back unconditionally and its temporary-file clean-up deleted by name, so a third writer racing the rollback could lose its version. The protocol now never deletes a file it cannot prove is either its own unmodified copy or the acknowledged old version.
+
+```mermaid
+flowchart TD
+  A[Open parent folder handle, no links] --> B[Content check against allowed versions]
+  B --> C[Exclusive temp file, write, fsync]
+  C --> D{Folder path still the opened folder?}
+  D -- no --> X[Refuse, remove temp]
+  D -- yes --> E[Exchange temp and target]
+  E --> F{Displaced = allowed version?}
+  F -- yes --> G[Remove displaced if same inode. Saved]
+  F -- no --> H{Target still our inode?}
+  H -- no --> K[Keep displaced copy, report its location]
+  H -- yes --> I[Exchange back]
+  I --> J{Temp is our inode with our bytes?}
+  J -- yes --> L[Remove it. Conflict]
+  J -- no --> K
+```
+
+- **Anchored (Unix).** The parent folder is opened without following links; creating, linking, exchanging and removing are relative to that handle, so a parent swapped for a link cannot redirect them. The folder path is re-verified before publishing.
+- **Exchange where supported.** Linux `renameat2(RENAME_EXCHANGE)` and macOS `renameatx_np(RENAME_SWAP)`; other Unix and filesystems without exchange re-verify the target's content and then rename.
+- **New files** are published with `linkat` (fails if the name exists), so a file created since the check is never clobbered.
+- **Windows** uses path operations (no handle-relative API in `std`, and `unsafe` is forbidden): the folder and the target's content are re-checked immediately before a replacing rename. A writer racing that rename can lose its change; file identity is not compared (no stable file ID in stable `std`).
+- **Errors.** A kept file is reported with its location as a save error; the document stays dirty. A failed folder flush after publishing is logged, not reported, because the content is already in place; durability then depends on the filesystem.
+
 ## Alternatives considered
 
 - **Write in place**: keeps hard links and ACLs but is not atomic; a crash leaves a truncated file.
@@ -25,7 +52,8 @@ The MVP saved through a predictable temporary name with `File::create`, which fo
 ## Consequences
 
 - Saves split hard links and do not copy ACLs or extended attributes; these limits are documented.
-- Outside Linux a writer racing the final rename can still lose its change.
+- On Windows, other Unix and filesystems without exchange, a writer racing the final rename can still lose its change.
+- A conflict found during the exchange can leave a hidden `.<name>.<random>.sorite-save` file next to the target; the error names it.
 - Each save re-reads the target once (bounded by the document limit).
 
 ## Validation

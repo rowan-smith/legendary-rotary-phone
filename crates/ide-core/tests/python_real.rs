@@ -1,6 +1,6 @@
 //! The Python vertical slice against a real interpreter and Pyright:
 //! static discovery, a virtual environment chosen by the user (made by the
-//! test itself, never committed or created by Axiom), tasks run with that
+//! test itself, never committed or created by Sorite), tasks run with that
 //! interpreter (module, pytest with JUnit results, unittest), a missing
 //! test runner, untrusted folders, and Pyright's diagnostics, hover,
 //! completion and definition with the chosen interpreter.

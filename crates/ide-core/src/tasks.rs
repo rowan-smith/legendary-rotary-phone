@@ -396,6 +396,8 @@ pub struct TaskResultSnapshot {
     pub action: TaskAction,
     pub provenance: String,
     pub workspace: PathBuf,
+    /// The folder the task ran in, once started.
+    pub cwd: Option<PathBuf>,
     pub state: String,
     pub problems: Vec<TaskProblem>,
     pub failed_tests: Vec<TestResult>,
@@ -660,6 +662,23 @@ impl Ide {
                 return Err(guidance);
             }
         }
+        // Refuse early where the scope is known (the project, or the
+        // configured working folder); the launch checks the final one.
+        let scope = match (&config.project, &config.cwd) {
+            (_, Some(rel)) => relative_inside(rel).map(|rel| authorization.root.join(rel)),
+            (Some(project), None) => match &self.projects {
+                ProjectsState::Ready(report) => report
+                    .projects
+                    .iter()
+                    .find(|p| &p.id == project)
+                    .map(|p| p.root.clone()),
+                _ => None,
+            },
+            (None, None) => Some(authorization.root.clone()),
+        };
+        if let Some(scope) = scope {
+            self.authorize_scope(Permission::WorkspaceExecution, &scope)?;
+        }
         let provenance = match &config.command {
             TaskCommand::Provider { provider, .. } => Provenance::Provider(provider.clone()),
             TaskCommand::Custom { .. } => Provenance::Custom,
@@ -834,9 +853,12 @@ impl Ide {
             lock(&run.inner).state = RunState::Starting;
             let supervisor = self.tasks.supervisor.clone();
             let path_var = std::env::var_os("PATH");
+            let Some(scope) = self.scope_check(Permission::WorkspaceExecution) else {
+                continue;
+            };
             let spawned = std::thread::Builder::new()
                 .name("task-launch".into())
-                .spawn(move || launch(&run, provider, &supervisor, path_var));
+                .spawn(move || launch(&run, provider, &supervisor, path_var, &scope));
             if let Err(err) = spawned {
                 log::error!("could not start task thread: {err}");
             }
@@ -1051,6 +1073,7 @@ impl Ide {
             action: shared.config.action,
             provenance: shared.provenance.to_string(),
             workspace: shared.root.clone(),
+            cwd: inner.cwd.clone(),
             state: inner.state.label(),
             problems: inner
                 .problems
@@ -1332,11 +1355,25 @@ fn launch(
     provider: Option<(Arc<dyn LanguageProvider>, ProjectDescriptor)>,
     supervisor: &Supervisor,
     path_var: Option<OsString>,
+    scope: &crate::trust::ScopeCheck,
 ) {
     let (spec, parser) = match prepare(run, provider, path_var) {
         Ok(prepared) => prepared,
         Err(reason) => return finish(run, RunState::Failed(reason)),
     };
+    // The actual working folder and a program inside the workspace: the
+    // nearest trust decision must allow them and nothing below the
+    // working folder may be restricted.
+    let program_inside = spec.program.starts_with(&run.root);
+    if let Err(reason) = scope.allows_scope(&spec.cwd).and_then(|()| {
+        if program_inside {
+            scope.allows_path(&spec.program)
+        } else {
+            Ok(())
+        }
+    }) {
+        return finish(run, RunState::Failed(reason));
+    }
     *lock(&run.parser) = parser;
     // Last check before the process exists.
     if run.revoked.load(Ordering::SeqCst) {

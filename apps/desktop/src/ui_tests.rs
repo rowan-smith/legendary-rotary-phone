@@ -297,13 +297,13 @@ fn unsaved_changes_are_offered_after_a_crash() {
         let doc = ide.open_file(&f.root.join("notes.md")).unwrap();
         ide.edit(doc, ide_core::text::EditCommand::Type("lost? ".into()));
         let deadline = Instant::now() + Duration::from_secs(10);
-        // The metadata file is written last (text first, both renamed
-        // into place), so once it exists the snapshot is complete.
+        // A record is published by one rename, so once it exists the
+        // snapshot is complete.
         let complete = || {
             fs::read_dir(f.config.join("recovery")).is_ok_and(|entries| {
                 entries
                     .flatten()
-                    .any(|e| e.path().extension().is_some_and(|x| x == "toml"))
+                    .any(|e| e.path().extension().is_some_and(|x| x == "rec"))
             })
         };
         while !complete() {
@@ -311,7 +311,7 @@ fn unsaved_changes_are_offered_after_a_crash() {
             ide.wait_for_background(Duration::from_millis(50));
             assert!(Instant::now() < deadline, "no snapshot written");
         }
-        std::mem::forget(ide); // crash: no clean-up
+        ide.abandon_for_tests(); // crash: no clean-up
     }
     let mut h = launch(&f);
     wait_until(&mut h, "the recovery prompt", |app| {

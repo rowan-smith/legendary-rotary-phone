@@ -10,7 +10,7 @@
 [fast]
 ide-ai = ["adapters", "agent", "context", "service", "transport"]
 ide-debug = ["sessions"]
-ide-core = ["ai", "ai_tools", "debugger", "files", "languages", "prediction", "search", "semantics", "session", "tasks", "toolchains", "transactions"]
+ide-core = ["agent_scans", "ai", "ai_privacy", "ai_tools", "debugger", "files", "languages", "nested_trust", "prediction", "search", "semantics", "session", "tasks", "toolchains", "transactions"]
 ide-languages = ["lsp_semantic"]
 ide-process = ["supervisor"]
 ide-terminal = ["pty"]
@@ -18,5 +18,5 @@ ide-terminal = ["pty"]
 [deep]
 # rust_real, dotnet_real, python_real, debug_real: opt-in (#[ignore])
 # tests; the real-toolchains job runs them.
-ide-core = ["async_core", "debug_real", "dotnet_real", "python_real", "rust_real"]
+ide-core = ["async_core", "debug_real", "dotnet_real", "hardening_acceptance", "python_real", "rust_real"]
 ide-languages = ["lsp_lifecycle"]

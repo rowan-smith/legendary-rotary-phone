@@ -4,7 +4,7 @@ title: Debugging
 
 # Debugging
 
-Axiom debugs Rust, C# and Python programs through the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/specification) (DAP). You install the adapter; Axiom starts it only when you start debugging, and only in a trusted folder.
+Sorite debugs Rust, C# and Python programs through the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/specification) (DAP). You install the adapter; Sorite starts it only when you start debugging, and only in a trusted folder.
 
 | Language | Adapter (licence) | What is debugged | Set up |
 |---|---|---|---|
@@ -21,7 +21,7 @@ Axiom debugs Rust, C# and Python programs through the [Debug Adapter Protocol](h
 - **Watch expressions** are evaluated only when you press **Evaluate**. Evaluating runs code in the program and can change its state.
 
 :::warning Source and running code can differ
-At launch Axiom records a hash of the project's source files and, for a built program, when it was built. If the paused file has unsaved edits, changed since launch, or changed after the build, the panel says so: the lines shown may not be the code that runs.
+At launch Sorite records a hash of the project's source files and, for a built program, when it was built. If the paused file has unsaved edits, changed since launch, or changed after the build, the panel says so: the lines shown may not be the code that runs.
 :::
 
 ## How it works
@@ -49,7 +49,7 @@ sequenceDiagram
 - **`ide-debug`** is a UI-free crate. It frames messages with the shared bounded reader (header and body limits), validates every message, and runs one session's state machine: starting, launching, configuring, running, paused, stopping, ended or failed. Events may arrive before responses; late, unknown and duplicate answers are ignored.
 - **Suspend generations:** every stop and every resume starts a new generation. Frames, scopes, variables and watch results belong to one generation; answers for an older one are dropped, and the view is cleared when the program resumes.
 - **Bounded:** queues in each direction, inspection requests waiting at once, frames per page and in all, variables per value, opened values, watches, breakpoints per file and console lines all have limits. A request that gets no answer in time fails on its own; one during start-up fails the session.
-- **Nothing the adapter asks is run.** Axiom does not offer `runInTerminal` or `startDebugging`; if an adapter sends them anyway, they are refused.
+- **Nothing the adapter asks is run.** Sorite does not offer `runInTerminal` or `startDebugging`; if an adapter sends them anyway, they are refused.
 - **Ending:** stop asks `terminate` (when supported), then `disconnect` with the program, then kills the adapter's process tree after a grace period. Revoking trust or opening another folder kills it at once.
 - **Providers decide the adapter.** `LaunchPlan` carries the adapter's argv, its `adapterID` and its own launch arguments, so the core and the panel have no adapter-specific code.
 - **Snapshots:** `Ide::debug_snapshot` gives a read-only copy of a stop: frames and the values already fetched, each with where it came from (generation, thread, frame, scope, path) and whether it was read without running program code. Watch results are never in it. [Predictive debugging](./prediction.md) and the AI tools use only this.

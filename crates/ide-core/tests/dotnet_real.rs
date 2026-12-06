@@ -246,7 +246,7 @@ fn solutions_are_discovered_statically_in_both_formats() {
 }
 
 /// Diagnostics for a failed build: the installed SDKs, a cold build of a
-/// fresh copy of the fixture outside Axiom (does a first build fail on its
+/// fresh copy of the fixture outside Sorite (does a first build fail on its
 /// own?), and the same build again in the fixture itself, all with normal
 /// verbosity.
 fn direct_build(f: &Fixture) -> String {
@@ -279,11 +279,11 @@ fn direct_build(f: &Fixture) -> String {
         .filter(|name| looks_secret(name))
         .collect();
     format!(
-        "dotnet --version: {}\ndotnet --list-sdks: {}\ncold build of a fresh copy: {}\ndotnet build again in the fixture: {}\nvariables Axiom withholds (names only): {dropped:?}\nfresh copy, Axiom's arguments and environment: {}\nfresh copy, Axiom's arguments, full environment, own process group, no stdin: {}",
+        "dotnet --version: {}\ndotnet --list-sdks: {}\ncold build of a fresh copy: {}\ndotnet build again in the fixture: {}\nvariables Sorite withholds (names only): {dropped:?}\nfresh copy, Sorite's arguments and environment: {}\nfresh copy, Sorite's arguments, full environment, own process group, no stdin: {}",
         run(&f.root, &["--version"]),
         run(&f.root, &["--list-sdks"]),
-        run(fresh.path(), &["build", "Shop.slnx", "-nologo", "-v:n"]),
-        run(&f.root, &["build", "Shop.slnx", "-nologo", "-v:n"]),
+        run(fresh.path(), &["build", "Shop.slnx", "-nologo", "-v:m"]),
+        run(&f.root, &["build", "Shop.slnx", "-nologo", "-v:m"]),
         like_axiom(like_axiom_env.path(), true),
         like_axiom(like_axiom_group.path(), false),
     )
@@ -333,7 +333,9 @@ fn like_axiom(cwd: &std::path::Path, filtered: bool) -> String {
     command
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
         .env("DOTNET_NOLOGO", "1")
-        .env("MSBUILDTERMINALLOGGER", "off");
+        .env("MSBUILDTERMINALLOGGER", "off")
+        .env("DOTNET_CLI_USE_MSBUILD_SERVER", "false")
+        .env("MSBUILDDISABLENODEREUSE", "1");
     command
         .output()
         .map(|o| {
@@ -366,6 +368,43 @@ fn copy_sources(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// Two folders, two tasks at once: a restore that ends while a build in
+/// another folder is still running. A build process left by the first task
+/// (a reusable MSBuild node, or the MSBuild server that SDK 11 starts by
+/// default) is killed with that task's process group; the build must not
+/// depend on it. Before the fix this failed on SDK 11 with only the
+/// restore lines and exit code 1.
+#[test]
+#[ignore = "requires the .NET SDK on PATH and nuget.org"]
+fn a_task_ending_never_breaks_a_build_running_in_another_folder() {
+    for round in 0..2 {
+        let (a, b) = (fixture(true), fixture(true));
+        let (mut ide_a, mut ide_b) = (ide(&a, true), ide(&b, true));
+        discover(&mut ide_a);
+        discover(&mut ide_b);
+        let restore = ide_b.run_task(&task(&ide_b, "restore")).unwrap();
+        let build = ide_a.run_task(&task(&ide_a, "build")).unwrap();
+        wait(&mut ide_b, "restore", Duration::from_secs(600), |ide| {
+            !ide.task_run(restore).unwrap().state.is_active()
+        });
+        wait(&mut ide_a, "build", Duration::from_secs(600), |ide| {
+            !ide.task_run(build).unwrap().state.is_active()
+        });
+        let state = ide_b.task_run(restore).unwrap().state;
+        assert!(
+            succeeded(&state),
+            "round {round}: restore {state:?}\n{}",
+            output(&ide_b, restore)
+        );
+        let state = ide_a.task_run(build).unwrap().state;
+        assert!(
+            succeeded(&state),
+            "round {round}: build {state:?}\n{}",
+            output(&ide_a, build)
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires the .NET SDK on PATH and nuget.org"]
 fn dotnet_tasks_build_run_and_test_with_structured_results() {
@@ -376,7 +415,7 @@ fn dotnet_tasks_build_run_and_test_with_structured_results() {
     let (build, state) = run(&mut ide, "build");
     assert!(
         succeeded(&state),
-        "{state:?}\n{}\n--- the same build, run directly with normal verbosity:\n{}",
+        "{state:?}\n{}\n--- the same build, run directly (minimal verbosity):\n{}",
         output(&ide, build),
         direct_build(&f)
     );

@@ -430,6 +430,18 @@ fn tasks_name_discovered_files_and_frameworks_only() {
             .map(String::as_str),
         Some("1")
     );
+    // No shared build processes outlive the task's process group.
+    assert_eq!(
+        build
+            .env
+            .get("DOTNET_CLI_USE_MSBUILD_SERVER")
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        build.env.get("MSBUILDDISABLENODEREUSE").map(String::as_str),
+        Some("1")
+    );
     assert_eq!(
         argv("run:src/Shop.App/Shop.App.csproj").unwrap().args,
         ["run", "--project", "src/Shop.App/Shop.App.csproj"]

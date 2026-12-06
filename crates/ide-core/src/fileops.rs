@@ -41,6 +41,8 @@ pub enum FileOpError {
     Unsaved(String),
     #[error("{0} already exists")]
     Exists(String),
+    #[error("{0} is still being saved; try again when that save finishes")]
+    Saving(String),
     #[error("{0}")]
     Io(String),
     #[error(transparent)]
@@ -182,6 +184,7 @@ impl Ide {
     /// ones) follow it.
     pub fn rename_path(&mut self, path: &Path, new_name: &str) -> Result<PathBuf, FileOpError> {
         let from = self.existing_in_workspace(path)?;
+        self.refuse_while_saving(&from)?;
         let parent = from.parent().expect("inside the workspace").to_path_buf();
         let target = parent.join(plain_name(new_name)?);
         if fs::symlink_metadata(&target).is_ok() {
@@ -198,6 +201,7 @@ impl Ide {
     /// has unsaved changes unless `discard_unsaved`.
     pub fn delete_path(&mut self, path: &Path, discard_unsaved: bool) -> Result<(), FileOpError> {
         let target = self.existing_in_workspace(path)?;
+        self.refuse_while_saving(&target)?;
         if !discard_unsaved
             && let Some(doc) = self
                 .documents
@@ -207,6 +211,19 @@ impl Ide {
             return Err(FileOpError::Unsaved(doc.file_name()));
         }
         self.submit_file_op(FileOp::Delete(target))
+    }
+
+    /// A save in flight would write the old path after the move or
+    /// deletion, recreating the file there.
+    fn refuse_while_saving(&self, target: &Path) -> Result<(), FileOpError> {
+        match self
+            .documents
+            .values()
+            .find(|d| d.path.starts_with(target) && self.is_saving(d.id))
+        {
+            Some(doc) => Err(FileOpError::Saving(doc.file_name())),
+            None => Ok(()),
+        }
     }
 
     fn submit_file_op(&mut self, op: FileOp) -> Result<(), FileOpError> {

@@ -122,7 +122,7 @@ pub trait OutputParser: Send + fmt::Debug {
     fn finish(&mut self, _out: &mut Vec<ParsedItem>) {}
 }
 
-/// For tools whose output has no structure Axiom knows: raw output only.
+/// For tools whose output has no structure Sorite knows: raw output only.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RawOutput;
 

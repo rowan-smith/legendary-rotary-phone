@@ -4,7 +4,7 @@ title: Tasks and terminal
 
 # Tasks and terminal
 
-Axiom runs build, check, restore, run and test commands as **tasks**, and opens an interactive **terminal** on request. Both run code the workspace controls, so both need [workspace trust](./security.md#workspace-trust). Neither starts on its own: opening a folder runs nothing. Design: [ADR 0018](../adr/0018-tasks-and-terminal.md).
+Sorite runs build, check, restore, run and test commands as **tasks**, and opens an interactive **terminal** on request. Both run code the workspace controls, so both need [workspace trust](./security.md#workspace-trust). Neither starts on its own: opening a folder runs nothing. Design: [ADR 0018](../adr/0018-tasks-and-terminal.md).
 
 ## Where tasks come from
 
@@ -47,6 +47,7 @@ sequenceDiagram
   - trust is checked when the task is queued and again just before the process starts.
 - **Environment.** The inherited environment minus variables whose names look like secrets ([process supervision](./process-supervision.md)), plus the task's own variables. Build tools need their toolchain variables (`CARGO_HOME`, `DOTNET_ROOT`, …), which the language-server allowlist would drop.
 - **Ownership.** Each task runs under the process supervisor, which owns its whole process tree. **Cancel** asks the tree to stop and kills it after 2 s. Revoking trust or opening another folder kills it at once. Quitting kills every task.
+- **No build daemons.** Whatever a task leaves in its process group is killed when the task's program exits, so a build process that would outlive it is turned off rather than shared: .NET tasks set `DOTNET_CLI_USE_MSBUILD_SERVER=false` (the MSBuild server is on by default from SDK 11) and `MSBUILDDISABLENODEREUSE=1`. Otherwise a build in one task could connect to another task's server or worker node and fail when that task ends.
 - **Results come only from output.** The exit code is shown as such. Diagnostics and test results exist only if the provider's parser read them; a line that looked like a result but could not be read is listed as unreadable. A panic in a parser loses that line's results, not the run.
 - **Paths are checked.** A reported file is opened only if it resolves inside the workspace. Others are listed but not navigable.
 
@@ -69,7 +70,7 @@ Before a provider task is queued, `Ide::toolchain_status` asks the language's to
 
 ### Build artifacts
 
-A provider's parser can report executables the tool built (Cargo's `compiler-artifact` messages, MSBuild's `Name -> path` lines). Each run keeps up to 100, newest last. `Ide::debug_launch_plan(run, target, args)` turns one into a debugger launch plan through the language's debug provider. The path is always the tool's own report; Axiom never guesses where a build put its output.
+A provider's parser can report executables the tool built (Cargo's `compiler-artifact` messages, MSBuild's `Name -> path` lines). Each run keeps up to 100, newest last. `Ide::debug_launch_plan(run, target, args)` turns one into a debugger launch plan through the language's debug provider. The path is always the tool's own report; Sorite never guesses where a build put its output.
 
 ### For AI
 
@@ -82,14 +83,14 @@ The AI host can also ask for the project graph (`ContextRequest::Projects`): eac
 **Run → New Terminal** (Ctrl+Shift+`) opens your shell (`$SHELL`, else `/bin/sh`; `%ComSpec%` on Windows) in the workspace folder, in a real pseudo-terminal: Unix PTYs or Windows ConPTY through `portable-pty`, decoded by the `vt100` terminal emulator.
 
 - Needs workspace trust; refused in restricted folders. At most 4 at once.
-- The shell inherits your environment, as in any terminal. It is your shell, started by you; the AI cannot type into it.
-- Keys are sent the way xterm sends them. While the terminal has focus, plain Ctrl+letter shortcuts (Ctrl+C, Ctrl+R, Ctrl+P, …) go to the shell; shortcuts with Shift or Alt, function keys and Ctrl+digit still reach Axiom. **Ctrl+1** returns to the editor.
+- The shell inherits your whole environment, secrets included, as in any terminal: it is a surface you authorise by opening it. Tasks, language servers and debug adapters, by contrast, get a filtered environment (see [process supervision](./process-supervision.md)). The AI cannot type into a terminal.
+- Keys are sent the way xterm sends them. While the terminal has focus, plain Ctrl+letter shortcuts (Ctrl+C, Ctrl+R, Ctrl+P, …) go to the shell; shortcuts with Shift or Alt, function keys and Ctrl+digit still reach Sorite. **Ctrl+1** returns to the editor.
 - Scrollback keeps 5,000 lines. One input (such as a paste) can be at most 64 KiB, and at most 64 inputs wait while the program is not reading.
-- Closing a terminal, revoking trust, opening another folder or quitting kills the shell and hangs up its session, which ends its foreground job.
+- The shell leads its own session, which the terminal owns (see [terminal sessions](./process-supervision.md#terminal-sessions)). Closing a terminal, revoking trust, opening another folder or quitting kills the shell's process group at once. When the shell has exited, for any reason including `exit`, whatever is left of its session is removed before the shell is reaped.
 
 :::warning[Background jobs]
 
-A job you start in the background (`command &`, `nohup`) is not in the shell's foreground group and can outlive the terminal, as with any terminal emulator. Tasks do not have this problem: their whole process tree is owned.
+On Linux this includes background and `nohup` jobs, even ones that ignore the hang-up. On macOS and the BSDs only the shell's own group is killed; other jobs get the hang-up and one that ignores it can outlive the terminal. On Windows the shell is placed in a kill-on-close job object. Anything that starts its own session or leaves the job (a daemon) escapes on every platform.
 
 :::
 

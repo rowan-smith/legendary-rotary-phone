@@ -6,10 +6,8 @@
 //! files, stops at fixed limits and can be cancelled. Nothing is indexed;
 //! each search reads the files again.
 
-use std::fs;
-use std::io::Read;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,6 +17,9 @@ use super::transaction::{ChangeTarget, EditProposal, FileChange, ProposalSource,
 use super::{Ide, IdeEvent, PendingJob};
 use crate::background::{Busy, Job};
 use crate::documents::DocumentId;
+use crate::workspace_fs::{
+    AccessError, EntryKind, RelPath, Visit, WalkBudget, WalkStop, WorkspaceFs,
+};
 
 /// What to look for.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -70,6 +71,8 @@ pub struct SearchLimits {
     pub max_file_bytes: u64,
     pub max_matches: usize,
     pub max_depth: usize,
+    /// Bytes read from disk by one search, all files together.
+    pub max_total_bytes: u64,
 }
 
 impl Default for SearchLimits {
@@ -79,6 +82,7 @@ impl Default for SearchLimits {
             max_file_bytes: 2 * 1024 * 1024,
             max_matches: 5_000,
             max_depth: 32,
+            max_total_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -136,81 +140,126 @@ impl SearchJob {
     pub(crate) fn run(&self) -> SearchOutput {
         let mut results = SearchResults::default();
         let mut files = Vec::new();
-        let mut stack = vec![(self.root.clone(), 0usize)];
-        let mut seen_files = 0usize;
-        'walk: while let Some((dir, depth)) = stack.pop() {
-            if self.cancel.load(Ordering::Relaxed) {
-                results.cancelled = true;
-                break;
+        let cancelled = || self.cancel.load(Ordering::Relaxed);
+        let reader = match WorkspaceFs::open(&self.root) {
+            Ok(reader) => reader,
+            Err(err) => {
+                results.truncated = Some(format!("the folder cannot be read: {err}"));
+                return self.output(files, results);
             }
-            let Ok(read) = fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut entries: Vec<_> = read.filter_map(Result::ok).collect();
-            entries.sort_by_key(|e| e.file_name());
-            let mut subdirs = Vec::new();
-            for entry in entries {
-                // `file_type` does not follow links: links are skipped.
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if kind.is_dir() {
-                    if !self.excluded.contains(&name) {
-                        if depth + 1 >= self.limits.max_depth {
-                            results.truncated =
-                                Some("folders nested too deeply were skipped".into());
-                        } else {
-                            subdirs.push(entry.path());
-                        }
-                    }
-                    continue;
-                }
-                if !kind.is_file() {
-                    continue;
+        };
+        let budget = WalkBudget {
+            // Entries of any kind, so a folder with millions of entries and
+            // few files still stops.
+            max_entries: self.limits.max_files.saturating_mul(4),
+            max_depth: self.limits.max_depth,
+            max_dir_entries: self.limits.max_files,
+        };
+        let mut seen_files = 0usize;
+        let mut bytes_read = 0u64;
+        let mut limit_reason = None;
+        let stop = reader.walk(
+            &RelPath::default(),
+            &budget,
+            &cancelled,
+            &mut |rel, kind| {
+                let name = rel
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default();
+                if kind == EntryKind::Dir {
+                    return if self.excluded.contains(name.as_ref()) {
+                        Visit::Skip
+                    } else {
+                        Visit::Continue
+                    };
                 }
                 seen_files += 1;
                 if seen_files > self.limits.max_files {
-                    results.truncated =
-                        Some(format!("stopped after {} files", self.limits.max_files));
-                    break 'walk;
+                    limit_reason = Some(format!("stopped after {} files", self.limits.max_files));
+                    return Visit::Stop;
                 }
-                let path = entry.path();
                 match &self.regex {
-                    None => files.push(path),
+                    None => files.push(reader.join(rel)),
                     Some(regex) => {
-                        if self.search_file(&path, regex, &mut results) {
-                            results.truncated =
-                                Some(format!("stopped after {} matches", self.limits.max_matches));
-                            break 'walk;
+                        if bytes_read >= self.limits.max_total_bytes {
+                            limit_reason = Some(format!(
+                                "stopped after reading {} MiB",
+                                self.limits.max_total_bytes / (1024 * 1024)
+                            ));
+                            return Visit::Stop;
+                        }
+                        let left = self.limits.max_total_bytes - bytes_read;
+                        if self.search_file(
+                            &reader,
+                            rel,
+                            regex,
+                            left,
+                            &mut bytes_read,
+                            &mut results,
+                        ) {
+                            if !results.cancelled {
+                                limit_reason = Some(format!(
+                                    "stopped after {} matches",
+                                    self.limits.max_matches
+                                ));
+                            }
+                            return Visit::Stop;
                         }
                     }
                 }
+                Visit::Continue
+            },
+        );
+        match stop {
+            Ok(Some(WalkStop::Cancelled)) => results.cancelled = true,
+            Ok(Some(WalkStop::Depth)) => {
+                results.truncated = Some("folders nested too deeply were skipped".into());
             }
-            // Depth-first in name order.
-            stack.extend(subdirs.into_iter().rev().map(|d| (d, depth + 1)));
+            Ok(Some(WalkStop::Entries | WalkStop::DirEntries)) => {
+                results.truncated = Some("stopped after visiting too many entries".into());
+            }
+            Ok(Some(WalkStop::Visitor) | None) => {}
+            Err(err) => results.truncated = Some(format!("the folder cannot be read: {err}")),
+        }
+        if limit_reason.is_some() {
+            results.truncated = limit_reason;
         }
         results.files_searched = seen_files.min(self.limits.max_files);
+        self.output(files, results)
+    }
+
+    fn output(&self, files: Vec<PathBuf>, results: SearchResults) -> SearchOutput {
         match self.regex {
             None => SearchOutput::Files(files, results.truncated),
             Some(_) => SearchOutput::Text(results),
         }
     }
 
-    /// Search one file; `true` when the match limit is reached.
-    fn search_file(&self, path: &Path, regex: &Regex, results: &mut SearchResults) -> bool {
-        let Ok(file) = fs::File::open(path) else {
-            return false;
+    /// Search one file; `true` when the match limit is reached or the
+    /// search was cancelled.
+    fn search_file(
+        &self,
+        reader: &WorkspaceFs,
+        rel: &RelPath,
+        regex: &Regex,
+        left: u64,
+        bytes_read: &mut u64,
+        results: &mut SearchResults,
+    ) -> bool {
+        let cancelled = || self.cancel.load(Ordering::Relaxed);
+        let limit = usize::try_from(self.limits.max_file_bytes.min(left)).unwrap_or(usize::MAX);
+        let bytes = match reader.read(rel, limit, &cancelled) {
+            Ok(bytes) => {
+                *bytes_read += bytes.len() as u64;
+                bytes
+            }
+            Err(AccessError::Cancelled) => {
+                results.cancelled = true;
+                return true;
+            }
+            Err(_) => return false,
         };
-        let mut bytes = Vec::new();
-        if file
-            .take(self.limits.max_file_bytes + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.len() as u64 > self.limits.max_file_bytes
-        {
-            return false;
-        }
         // Binary files (NUL in the first 8 KiB) and non-UTF-8 are skipped.
         if bytes.iter().take(8192).any(|b| *b == 0) {
             return false;
@@ -218,16 +267,22 @@ impl SearchJob {
         let Ok(text) = std::str::from_utf8(&bytes) else {
             return false;
         };
+        let path = reader.join(rel);
         for (line_no, line) in text.lines().enumerate() {
+            // Checked on every line, matching or not.
+            if line_no % 256 == 0 && cancelled() {
+                results.cancelled = true;
+                return true;
+            }
             for m in regex.find_iter(line) {
-                if self.cancel.load(Ordering::Relaxed) {
+                if cancelled() {
                     results.cancelled = true;
                     return true;
                 }
                 let start = line[..m.start()].chars().count();
                 let len = m.as_str().chars().count();
                 results.hits.push(SearchHit {
-                    path: path.to_path_buf(),
+                    path: path.clone(),
                     line: line_no,
                     columns: start..start + len,
                     preview: line.chars().take(400).collect(),

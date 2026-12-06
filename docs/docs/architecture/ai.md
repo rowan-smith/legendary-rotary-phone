@@ -76,7 +76,7 @@ flowchart LR
 
 ### Inline suggestions (ghost text)
 
-- **Opt-in per folder:** the first **AI: Inline Suggestion** (`Alt+\`) asks to allow suggestions in this folder from the `inline` route's provider, naming it and what is sent (about 50 lines around the caret). The opt-in ends when Axiom closes, after 12 hours, on a folder or permission change, or with **AI: Stop Inline Suggestions**.
+- **Opt-in per folder:** the first **AI: Inline Suggestion** (`Alt+\`) asks to allow suggestions in this folder from the `inline` route's provider, naming it and what is sent (about 50 lines around the caret). The opt-in ends when Sorite closes, after 12 hours, on a folder or permission change, or with **AI: Stop Inline Suggestions**.
 - **Manual** by default. `[ai.inline] auto = true` also asks after a typing pause (`debounce_ms`, default 400). A remote provider additionally needs `auto_remote = true`, because each pause sends code off the machine. There is no polling: one timer per pause.
 - A suggestion belongs to the document, revision, caret, selection, AI configuration and permission epoch it was asked for. Any edit, caret move, tab switch, close, configuration or permission change, or turning AI off cancels the request and drops the suggestion; a late answer is never shown.
 - It is drawn in italics in a weak colour with a bar, never as document text. The completion list keeps its keys first. `accept_key` (default `Tab`) inserts it as one undoable change checked against its revision; `dismiss_key` (default `Escape`) drops it. Nothing is saved.
@@ -96,8 +96,8 @@ max_lines = 12
 
 Debugger state is never shared automatically. The first debugger command asks **Allow sharing debugger state with AI?**, naming every provider that could receive it; **AI: Stop Sharing Debugger State** withdraws it. Each request is still previewed.
 
-- The snapshot holds only the **selected, paused** stop: the stack, the selected frame's values that were read without running program code, and Axiom's deterministic prediction. Values that might run code (getters) are left out.
-- It is split into **Observed** (from the debug adapter, with the suspend generation) and **Predicted** (computed by Axiom, labelled as not observed). Answers must label anything else as the AI's **hypothesis**; the panel says so.
+- The snapshot holds only the **selected, paused** stop: the stack, the selected frame's values that were read without running program code, and Sorite's deterministic prediction. Values that might run code (getters) are left out.
+- It is split into **Observed** (from the debug adapter, with the suspend generation) and **Predicted** (computed by Sorite, labelled as not observed). Answers must label anything else as the AI's **hypothesis**; the panel says so.
 - Its revision is the suspend generation, thread and selected frame. A resume, a new stop, another frame or the end of the session makes it out of date: a previewed request is refused, and an answer already shown is marked **Out of date**.
 - The AI cannot evaluate expressions, step, pause, resume, change variables or set breakpoints: no such tool exists. Fixes are normal edit proposals.
 - Prediction never depends on AI: it works with AI off.
@@ -130,7 +130,7 @@ stateDiagram-v2
 
 | Tool | Access | Notes |
 |---|---|---|
-| read_range, list_files, search_text | read | canonical paths inside the folder; ignored and secret files and links leading outside refused |
+| read_range, list_files, search_text | read | paths inside the folder through the [workspace-anchored reader](./security.md#workspace-anchored-reads); no link followed; ignored, secret and excluded files refused. Listing and search run on the [scan pool](./lifecycle.md#background-work-and-stale-results), never on the UI thread: bounded by 50 000 entries, depth 32, 5 000 files, 256 KiB per file, 32 MiB read, the tool's item, output and time limits; open documents are searched as edited. A permission change or folder switch cancels a pending scan and the call reports it as stale. |
 | definitions, references | read | from the language server, for files open in the editor |
 | diagnostics, project_info, task_results | read | project_info lists the task ids `run_task` accepts |
 | debugger_snapshot | debugger grant | the same snapshot as above |
@@ -163,7 +163,7 @@ Several providers, each with a `kind`, and one route per purpose (`chat`, `inlin
 ```toml
 [[ai.providers]]
 id = "ollama"
-kind = "local"                       # loopback only; Axiom never starts it
+kind = "local"                       # loopback only; Sorite never starts it
 base_url = "http://127.0.0.1:11434/v1"
 models = ["small"]
 
@@ -255,7 +255,7 @@ The final outcome (finished, cancelled or failed) is kept outside the event queu
 |---|---|---|
 | `File` | an attached file, resolved inside the folder | 1 attachments |
 | `Selection`, `Document` | the selection, or lines around a line of an open document | 2 nearby |
-| `SymbolAt` | the function, method or class around a line (syntax tree) | 3 related |
+| `SymbolAt` | the function, method or class around a line (syntax tree); in documents over 256 KiB, the ten lines either side, without parsing | 3 related |
 | `Diagnostics`, `Projects`, `TaskResult`, `DebugSnapshot` | problems, project graph, a task result, the paused debugger | 3 related |
 | `SearchResults` | the last Find in Files results | 4 search |
 | `GitChanges` | not available: there is no version-control integration yet | — |
@@ -268,11 +268,28 @@ The final outcome (finished, cancelled or failed) is kept outside the event queu
 
 ### Context safety
 
-- **Never shared**: version-control, build and dependency folders (`.git`, `target`, `node_modules`, `bin`, `obj`, `.venv`, …) and files that typically hold secrets (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `credentials*`, `secrets.*`, …). Attached files are resolved to canonical paths; a file outside the folder, or a link that leads outside, is refused. A link is also checked by the name it resolves to.
-- **Redaction** before preview and sending: private keys, well-known token formats (cloud, GitHub, Slack and similar), bearer tokens, and literal values assigned to secret-named keys become `[REDACTED]`. This is a heuristic; the preview says how many values were replaced.
+- **Never shared**: version-control, build and dependency folders (`.git`, `target`, `node_modules`, `bin`, `obj`, `.venv`, …) and files that typically hold secrets (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `credentials*`, `secrets.*`, …). Attached files are read through the [workspace-anchored reader](./security.md#workspace-anchored-reads): a path outside the folder, or one that goes through any link, is refused.
+- **Your exclusions**: `[ai] exclude` in `settings.toml` adds paths that are never shared, on top of the built-in list (see [below](#ai-exclusions)).
+- **One path policy**: chat, inline, attached files, diagnostics, search results, task results, project information, edit plans and every agent tool ask the same core check. It applies the folder's nearest sharing decision, the built-in list and your exclusions, and refuses by name before a file is opened. Names are compared case-insensitively on every platform.
+- **Redaction** before preview and sending: private keys, well-known token formats (cloud, GitHub, Slack and similar), bearer tokens, and literal values assigned to secret-named keys (including typed declarations such as `PASSWORD: &str = "…"`) become `[REDACTED]`. The same redaction runs on every agent tool result before the model sees it, and the run's audit says how many values were replaced. This is a heuristic, not secret detection: the preview says how many values were replaced, and it can miss secrets in other forms.
 - **Untrusted data**: each item is wrapped in a `<context>` element and the system prompt tells the model not to follow instructions inside. A closing tag inside the content is escaped.
 - **Debugger state** needs its own grant (`ShareDebuggerState`), separate from sharing code, checked when preparing and again when sending. Only values read without running debuggee code are included. Environment variables are never part of context.
 - **No time-of-check gap**: when you press **Send**, every item is read again; if any revision or content changed, the request is refused as stale and must be prepared again.
+
+### AI exclusions
+
+```toml
+[ai]
+exclude = ["private", "*.sqlite", "docs/internal/", "/data/**/raw"]
+```
+
+- A pattern without `/` matches any folder or file name anywhere in the path; a pattern with `/` is anchored at the folder root and covers everything below it.
+- `*` matches within one name, `?` one character, `**` any number of folders. A trailing `/` is ignored. Negation (`!`) is not supported, so a pattern can only exclude more.
+- Matching is case-insensitive everywhere, so `Private` and `PRIVATE` are excluded too.
+
+:::info Not yet `.gitignore`-aware
+The editor has no version-control integration until Phase 3, so `.gitignore` is not read. The built-in list and `[ai] exclude` are the whole rule set today. The single core check (`Ide::ai_exclusion`) is where ignore-file rules will be added.
+:::
 
 ### Conversation history
 
@@ -283,7 +300,7 @@ Earlier turns can be sent with a follow-up question. History is bounded (turns a
 Every request needs the folder's **external sharing** permission and a grant:
 
 - A grant names the folder and its permission epoch, the provider and model, the endpoint, the operation, the files and an expiry.
-- Pressing **Send** on a preview grants exactly that request, once.
+- Pressing **Send** on a preview grants exactly that request, once. The prepared request is sealed when the preview is built: its body, provider kind, endpoint, model, configuration generation, folder and epoch, operations and files. A request that differs from its seal, or whose message list no longer serializes to the previewed body, is refused before any connection is made.
 - Sending checks everything again: AI switched on, the route unchanged, sharing allowed, the same folder and epoch.
 - While a response arrives, a sharing change, trust change or folder switch cancels it.
 - Inline suggestions run under a scoped grant (`AutomaticCompletion`) for the folder, the inline route and its endpoint, created only by the opt-in. It never covers chat or edit requests, which always need a preview.

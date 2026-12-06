@@ -1809,8 +1809,10 @@ dependencies = [
 name = "ide-terminal"
 version = "0.1.0"
 dependencies = [
+ "ide-process",
  "log",
  "portable-pty",
+ "rustix 1.1.6",
  "thiserror 2.0.21",
  "vt100",
 ]

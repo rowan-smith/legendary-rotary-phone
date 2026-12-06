@@ -118,7 +118,19 @@ mod tests {
             .arg("5")
             .spawn()
             .unwrap();
-        let tree = process_tree_memory(std::process::id()).unwrap();
+        // `/proc/<pid>/task/<tid>/children` is documented as not always
+        // reliable; one CI run missed a just-spawned child. Read again for
+        // up to a second before judging.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let tree = loop {
+            let tree = process_tree_memory(std::process::id()).unwrap();
+            if tree.processes.iter().any(|p| p.pid == child.id())
+                || std::time::Instant::now() > deadline
+            {
+                break tree;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(tree.processes[0].rss_kib > 0);

@@ -246,6 +246,10 @@ pub enum SaveError {
     Unsafe { path: PathBuf, reason: String },
     #[error("could not save {path}: {message}")]
     Io { path: PathBuf, message: String },
+    /// A background save of the document has not finished; saving again
+    /// now could publish out of order.
+    #[error("{path} is still being saved; try again when that save finishes")]
+    InProgress { path: PathBuf },
 }
 
 /// Read and decode a document through the single bounded reader.

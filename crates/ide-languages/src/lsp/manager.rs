@@ -1073,7 +1073,7 @@ impl LanguageServiceManager {
             TransportEvent::Diagnostics(params) => {
                 events.push(ManagerEvent::Diagnostics {
                     key: key.clone(),
-                    uri: params.uri,
+                    uri: super::uri::normalize_uri(params.uri),
                     version: params.version,
                     diagnostics: params.diagnostics,
                 });

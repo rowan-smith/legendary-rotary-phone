@@ -38,7 +38,12 @@ impl fmt::Debug for TerminalState {
 impl Ide {
     /// Open a terminal running the user's shell in the workspace folder.
     pub fn open_terminal(&mut self, rows: u16, cols: u16) -> Result<TerminalId, String> {
-        let authorization = self.authorize(Permission::WorkspaceExecution)?;
+        let root = self
+            .workspace()
+            .map(|w| w.root().to_path_buf())
+            .ok_or("no workspace is open")?;
+        // A shell at the root can reach every folder below it.
+        let authorization = self.authorize_scope(Permission::WorkspaceExecution, &root)?;
         if self.terminals.open.len() >= MAX_TERMINALS {
             return Err(format!("at most {MAX_TERMINALS} terminals can be open"));
         }

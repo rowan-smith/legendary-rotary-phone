@@ -2239,7 +2239,7 @@ impl AxiomApp {
                 let mut discard = None;
                 modal.show(ctx, |ui| {
                     ui.heading("Recover unsaved changes");
-                    ui.label("Axiom found changes that were not saved when it last closed. Recovering never changes the file on disk.");
+                    ui.label("Sorite found changes that were not saved when it last closed. Recovering never changes the file on disk.");
                     for entry in &entries {
                         ui.horizontal(|ui| {
                             let name = if entry.untitled {
@@ -2282,7 +2282,12 @@ impl AxiomApp {
                 match action {
                     Some(ReviewAction::Apply) => {
                         let accepted = |c: usize, e: usize| review.is_accepted(c, e);
-                        match self.ide.apply_proposal(&review.proposal, &accepted) {
+                        // Bound to what the dialog showed: a file changed on
+                        // disk or in the editor meanwhile is refused.
+                        match self
+                            .ide
+                            .apply_reviewed(&review.proposal, &accepted, &review.preview)
+                        {
                             Ok(_) => {
                                 self.notify(Notice::Info(format!(
                                     "Applied “{}”. Review and save the changed files; Edit > Undo Last Multi-File Change reverts it.",
@@ -2387,7 +2392,7 @@ impl AxiomApp {
                             "This provider is not on this computer. Automatic suggestions also need `auto_remote = true` under [ai.inline].",
                         );
                     }
-                    ui.label("Ends when you close Axiom, switch folders, change permissions or choose AI: Stop Inline Suggestions.");
+                    ui.label("Ends when you close Sorite, switch folders, change permissions or choose AI: Stop Inline Suggestions.");
                     ui.horizontal(|ui| {
                         allow = ui.button("Allow").clicked();
                         if ui.button("Cancel").clicked() {
@@ -2409,12 +2414,12 @@ impl AxiomApp {
                 modal.show(ctx, |ui| {
                     ui.set_width(560.0);
                     ui.heading("Allow sharing debugger state with AI?");
-                    ui.label("When you ask a debugger question, the paused program's stack, the values of the selected frame that were read without running program code, and Axiom's prediction may be sent to:");
+                    ui.label("When you ask a debugger question, the paused program's stack, the values of the selected frame that were read without running program code, and Sorite's prediction may be sent to:");
                     for destination in &destinations {
                         ui.label(format!("• {destination}"));
                     }
                     ui.label("Each request is still previewed before it is sent. The AI cannot evaluate expressions, step, pause, resume, change variables or set breakpoints.");
-                    ui.label("Ends when you close Axiom, switch folders, change permissions or choose AI: Stop Sharing Debugger State.");
+                    ui.label("Ends when you close Sorite, switch folders, change permissions or choose AI: Stop Sharing Debugger State.");
                     ui.horizontal(|ui| {
                         allow = ui.button("Allow").clicked();
                         if ui.button("Cancel").clicked() {
@@ -2686,9 +2691,6 @@ impl AxiomApp {
     }
 }
 
-/// Folder to open for a single file: the nearest ancestor that looks like a
-/// project root (VCS or build manifest), else the file's own directory.
-/// Only reads directory entries; nothing in the project is executed.
 /// The egui shortcut for a chord, if egui knows the key.
 fn to_shortcut(chord: &KeyChord) -> Option<KeyboardShortcut> {
     let key = Key::from_name(&chord.key)?;

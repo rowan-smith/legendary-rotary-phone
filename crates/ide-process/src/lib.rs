@@ -20,6 +20,7 @@
 pub mod framing;
 mod output;
 mod platform;
+pub mod session;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -270,7 +271,19 @@ impl Supervisor {
             return Err(SpawnError::ShuttingDown);
         }
         let program = spec.program.display().to_string();
-        let mut command = Command::new(&spec.program);
+        #[cfg(windows)]
+        let resolved = {
+            let path_var = spec
+                .env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| std::ffi::OsString::from(v))
+                .or_else(|| std::env::var_os("PATH"));
+            windows_shim(&spec.program, path_var.as_deref())
+        };
+        #[cfg(not(windows))]
+        let resolved: Option<PathBuf> = None;
+        let mut command = Command::new(resolved.as_deref().unwrap_or(&spec.program));
         command.args(&spec.args).current_dir(&spec.cwd);
         command.env_clear();
         for (name, value) in output::filtered_env(spec.env_policy, std::env::vars_os()) {
@@ -446,6 +459,32 @@ impl Supervisor {
     }
 }
 
+/// A bare program name that is only installed as a `.cmd` or `.bat` shim
+/// (npm installs `pyright-langserver` that way on Windows). `Command` looks
+/// for `<name>.exe` only, so the shim is found here, in the absolute
+/// entries of `PATH`; an `.exe` of the same name wins and is left to
+/// `Command`. Arguments to a batch file are escaped by the standard
+/// library, which refuses arguments it cannot pass safely.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_shim(program: &std::path::Path, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let name = program.to_str()?;
+    if program.components().count() != 1 || program.extension().is_some() {
+        return None;
+    }
+    for dir in std::env::split_paths(path_var?).filter(|d| d.is_absolute()) {
+        if dir.join(format!("{name}.exe")).is_file() {
+            return None;
+        }
+        for ext in ["cmd", "bat"] {
+            let candidate = dir.join(format!("{name}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) {
     if let Err(err) = thread::Builder::new().name(name.into()).spawn(f) {
         log::error!("could not start {name} thread: {err}");
@@ -592,5 +631,37 @@ impl Drop for ProcessHandle {
         if !self.is_finished() {
             self.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod shim_tests {
+    use super::windows_shim;
+    use std::path::Path;
+
+    #[test]
+    fn a_cmd_shim_is_found_and_an_exe_wins() {
+        let dir = std::env::temp_dir().join(format!("ide-process-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = dir.join("a");
+        let second = dir.join("b");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("server.cmd"), "").unwrap();
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(
+            windows_shim(Path::new("server"), Some(&path)),
+            Some(second.join("server.cmd"))
+        );
+        // An .exe earlier on PATH is left to `Command`.
+        std::fs::write(first.join("server.exe"), "").unwrap();
+        assert_eq!(windows_shim(Path::new("server"), Some(&path)), None);
+        // Paths, names with an extension and relative PATH entries are
+        // never resolved here.
+        assert_eq!(windows_shim(&second.join("server"), Some(&path)), None);
+        assert_eq!(windows_shim(Path::new("server.cmd"), Some(&path)), None);
+        let relative = std::ffi::OsString::from("b");
+        assert_eq!(windows_shim(Path::new("server"), Some(&relative)), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,7 +38,7 @@ title: Known limitations
 - Semantic features are verified against real rust-analyzer, csharp-ls and Pyright (Linux) and the fake server. Server commands are never run, so code actions that need one are unavailable, and edits that create, rename or delete files are refused.
 - Completion uses insert mode only and has no snippet tabstop navigation; range formatting, format on save, code lenses, inlay hints and semantic tokens are not implemented.
 - TypeScript has syntax highlighting but no server.
-- The initial parse of a large file (up to 1 MiB) runs on the UI thread (~0.1 s at 900 KB).
+- Parsing runs on the syntax worker (opening a 900 KB file takes about 2 ms on the UI thread; [measured](../performance.md#hardening-spot-check-2026-12-06)) and predictions on their own worker. One parse remains on the UI thread: the AI's symbol context parses documents up to 256 KiB afresh (larger ones share the lines around the caret instead). Its time is not measured separately.
 
 ## Tasks and terminal
 
@@ -49,7 +49,7 @@ title: Known limitations
 - Python interpreters are offered from conventional environment folders and `PATH` only; conda, pyenv and Poetry environments elsewhere are not listed. Project metadata from `setup.py` or a build backend is not read. pytest results need its JUnit report; unittest results come from its verbose output.
 - .NET discovery never evaluates MSBuild: conditional or computed properties are shown as unresolved, `global.json` `paths` (SDK 10) is not read, and csharp-ls picks the solution in its root folder itself (several solutions in one folder are not chosen between). `dotnet test` results need the VSTest TRX logger; projects that switch to Microsoft.Testing.Platform get problems and raw output only.
 - Task settings last for the session; they are not saved.
-- The terminal draws plain text (no colours yet), has no mouse selection, and background jobs can outlive it.
+- The terminal draws plain text (no colours yet), has no mouse selection, and on macOS and other non-Linux Unix systems background jobs that leave the shell's process group and ignore the hang-up can outlive it ([terminal sessions](../architecture/process-supervision.md#terminal-sessions)).
 
 ## Extensions, profiles, AI
 

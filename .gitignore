@@ -6,3 +6,11 @@ node_modules/
 .env
 .env.*
 !.env.example
+
+# Python bytecode (tools/ci)
+__pycache__/
+*.py[cod]
+
+# .NET build output in fixtures
+fixtures/**/bin/
+fixtures/**/obj/

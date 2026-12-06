@@ -141,9 +141,65 @@ pub struct Prepared {
     /// Locally estimated input size, labelled as an estimate.
     pub estimated_input: Count,
     pub answer: Answer,
+    /// What the user approves, captured when the preview was built. The
+    /// public fields are for display; send refuses a request whose body,
+    /// destination, scope, operations or files no longer match this.
+    seal: Option<Seal>,
+}
+
+/// The parts of a [`Prepared`] request an approval is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seal {
+    body: String,
+    endpoint: String,
+    route: String,
+    kind: &'static str,
+    generation: u64,
+    scope: WorkspaceScope,
+    operations: Vec<Operation>,
+    paths: Vec<PathBuf>,
+}
+
+impl Seal {
+    fn of(prepared: &Prepared) -> Self {
+        Self {
+            body: prepared.body.clone(),
+            endpoint: prepared.route.endpoint.as_str().to_owned(),
+            route: prepared.route.route.to_string(),
+            kind: prepared.route.kind.label(),
+            generation: prepared.route.generation,
+            scope: prepared.scope.clone(),
+            operations: prepared.operations.clone(),
+            paths: prepared.paths.clone(),
+        }
+    }
 }
 
 impl Prepared {
+    /// Capture what the preview shows; called once the request is built.
+    fn sealed(mut self) -> Self {
+        self.seal = Some(Seal::of(&self));
+        self
+    }
+
+    /// Refuse a request that differs from its preview: a changed field, or
+    /// a model request that no longer serializes to the previewed body.
+    fn check_seal(&self) -> Result<(), AiError> {
+        let body = wire::body(
+            self.route.kind,
+            self.route.route.model.as_str(),
+            &self.route.capabilities,
+            &self.request,
+        )?;
+        let current = Seal::of(self);
+        if self.seal.as_ref() != Some(&current) || body != current.body {
+            return Err(AiError::Stale(
+                "the request changed after its preview; prepare it again".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Provider, endpoint and model, as the preview shows them.
     pub fn destination(&self) -> String {
         format!(
@@ -431,7 +487,9 @@ impl AiService {
             },
             estimated_input,
             answer,
-        })
+            seal: None,
+        }
+        .sealed())
     }
 
     /// A live grant to share debugger state for this workspace and route.
@@ -520,6 +578,7 @@ impl AiService {
                 "the workspace or its permissions changed after the preview".into(),
             ));
         }
+        prepared.check_seal()?;
         self.check_sources(host, &prepared)?;
         if prepared.operations.contains(&Operation::ShareDebuggerState) {
             self.debugger_consent(&prepared.scope, &prepared.route, now)?;
@@ -639,7 +698,9 @@ impl AiService {
             kind: JobKind::Interactive,
             estimated_input,
             answer: Answer::Prose,
-        })
+            seal: None,
+        }
+        .sealed())
     }
 
     /// Withdraw the user's grants for `operation`.
@@ -648,6 +709,7 @@ impl AiService {
     }
 
     fn dispatch(&mut self, prepared: Prepared, now: Instant) -> Result<AiJobId, AiError> {
+        prepared.check_seal()?;
         if prepared.route.generation != self.registry.generation() {
             return Err(AiError::Stale("the AI provider or model changed".into()));
         }

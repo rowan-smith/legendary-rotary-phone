@@ -5,14 +5,18 @@
 //!   that the opened handle is a regular file, read at most `limit + 1`
 //!   bytes and fail if the file changed or was replaced during the read.
 //! - Saves go to a pinned, already resolved path. A target or parent that
-//!   became a symbolic link is refused. Data is written to an exclusively
-//!   created, randomly named temporary file in the same directory, flushed
-//!   and published by an atomic rename. There is no remove-then-rename
-//!   fallback.
+//!   became a symbolic link is refused. On Unix the parent folder is opened
+//!   once and every step is relative to that handle. Data is written to an
+//!   exclusively created, randomly named temporary file in the same
+//!   directory, flushed and published atomically. There is no
+//!   remove-then-rename fallback.
 //! - The version on disk is checked against the versions the caller allows
-//!   immediately before publishing. On Linux, the publish itself is an
-//!   atomic exchange, and the displaced file is verified afterwards; a
-//!   mismatch is exchanged back. Elsewhere a portable rename is not a
+//!   immediately before publishing. On Linux and macOS the publish itself
+//!   is an atomic exchange, and the displaced file is verified afterwards.
+//!   A mismatch is exchanged back only while the target still holds our
+//!   file; a file that cannot be proven to be our own copy or the
+//!   acknowledged old version is never deleted but kept and reported.
+//!   Elsewhere the content is re-verified before a rename, which is not a
 //!   compare-and-swap: a non-cooperating writer can still slip in between
 //!   the final check and the rename.
 
@@ -188,6 +192,17 @@ fn read_bounded_with(
     Ok((bytes, fingerprint))
 }
 
+/// The first `max` bytes of a regular file (no link followed), and its
+/// full size. For headers of application-owned files.
+pub(crate) fn read_prefix(path: &Path, max: usize) -> Result<(Vec<u8>, u64), ReadError> {
+    let file = open_no_follow(path)?;
+    let meta = file.metadata()?;
+    check_regular(&meta)?;
+    let mut bytes = Vec::with_capacity(max.min(usize::try_from(meta.len()).unwrap_or(max)));
+    (&file).take(max as u64).read_to_end(&mut bytes)?;
+    Ok((bytes, meta.len()))
+}
+
 /// The version currently at `path`, compared by full content.
 pub(crate) fn observe(path: &Path, limit: usize) -> Result<ExternalVersion, ReadError> {
     match read_bounded(path, limit) {
@@ -261,19 +276,57 @@ pub(crate) fn save_checked(
     allowed: &[ExternalVersion],
     limit: usize,
 ) -> Result<Fingerprint, WriteError> {
-    save_checked_with(path, bytes, allowed, limit, |_| Ok(()))
+    save_checked_with(path, bytes, allowed, limit, &mut |_, _, _| Ok(()))
 }
 
-/// `before_publish` runs after the temporary file is complete and before it
-/// replaces the target, so tests can inject failures and races.
+/// Points in a save where tests inject failures and competing writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveStage {
+    /// The temporary file is complete; nothing is published yet.
+    BeforePublish,
+    /// Exchange publish: the new file is at the target and the displaced
+    /// file at the temporary name, not yet verified.
+    AfterExchange,
+    /// The displaced file was not an allowed version; about to put it
+    /// back.
+    BeforeRollback,
+    /// The displaced file was put back; the temporary name holds what was
+    /// at the target.
+    AfterRollback,
+}
+
+/// The hook gets the stage, the target path and the temporary path.
+type SaveHook<'a> = &'a mut dyn FnMut(SaveStage, &Path, &Path) -> io::Result<()>;
+
+/// Save protocol (Unix; see ADR 0010 in `docs/docs/adr/`):
+///
+/// 1. Check the parent folder resolves to itself, open it without
+///    following links and do every later step relative to that handle.
+/// 2. Compare the version on disk with `allowed` by content.
+/// 3. Write an exclusively created temporary file in the same folder,
+///    flush it, then refuse if the folder path no longer names the opened
+///    folder.
+/// 4. Publish: a missing target is created without clobbering; an
+///    existing one is exchanged atomically where supported (Linux, macOS)
+///    and the displaced file verified. A displaced file that is not an
+///    allowed version is put back only if the target still holds our
+///    file; anything that cannot be proven to be our own copy or the
+///    acknowledged old version is never deleted but kept and reported.
+///    Elsewhere the content is re-verified immediately before a rename,
+///    which is not a compare-and-swap.
+/// 5. Flush the folder.
 fn save_checked_with(
     path: &Path,
     bytes: &[u8],
     allowed: &[ExternalVersion],
     limit: usize,
-    before_publish: impl FnOnce(&Path) -> io::Result<()>,
+    hook: SaveHook<'_>,
 ) -> Result<Fingerprint, WriteError> {
     let parent = check_parent(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| WriteError::Unsafe("path has no file name".into()))?;
+    let dir = publish::Folder::open(parent)?;
     let current = match observe(path, limit) {
         Ok(version) => version,
         Err(ReadError::Symlink) => {
@@ -301,107 +354,499 @@ fn save_checked_with(
         return Err(WriteError::Conflict(Some(current)));
     }
 
-    let name = path
-        .file_name()
-        .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-    // Exclusive creation (O_EXCL / CREATE_NEW) with a random name and
-    // owner-only permissions: never follows or reuses an existing entry.
-    let mut temp = tempfile::Builder::new()
-        .prefix(&format!(".{name}."))
-        .suffix(".axiom-save")
-        .rand_bytes(12)
-        .tempfile_in(parent)?;
-    temp.as_file_mut().write_all(bytes)?;
-    if let ExternalVersion::Present(_) = current {
-        let target_meta = fs::symlink_metadata(path)?;
-        preserve_metadata(temp.as_file(), &target_meta)?;
+    // Exclusive creation with a random name and owner-only permissions:
+    // never follows or reuses an existing entry. Removed again on every
+    // failure before publishing.
+    let mut temp = dir.create_temp(name)?;
+    let temp = &mut temp;
+    let prepared = (|| -> Result<(), WriteError> {
+        temp.file.write_all(bytes)?;
+        if let ExternalVersion::Present(_) = current {
+            dir.preserve_metadata(&temp.file, name)?;
+        }
+        temp.file.sync_all()?;
+        hook(SaveStage::BeforePublish, path, &dir.path_of(&temp.name))?;
+        if !dir.still_at_path() {
+            return Err(WriteError::Unsafe(
+                "the folder was moved or replaced during the save; nothing was written".into(),
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(err) = prepared {
+        dir.discard_temp(temp);
+        return Err(err);
     }
-    temp.as_file().sync_all()?;
-    before_publish(path)?;
 
-    let file = match current {
+    match current {
         ExternalVersion::Missing => {
             // Never clobber a file created since the check.
-            temp.persist_noclobber(path).map_err(|err| {
-                if err.error.kind() == io::ErrorKind::AlreadyExists {
-                    WriteError::Conflict(observe(path, limit).ok())
-                } else {
-                    WriteError::Io(err.error)
+            match dir.publish_new(temp, name) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    dir.discard_temp(temp);
+                    return Err(WriteError::Conflict(observe(path, limit).ok()));
                 }
-            })?
+                Err(err) => {
+                    dir.discard_temp(temp);
+                    return Err(WriteError::Io(err));
+                }
+            }
         }
-        ExternalVersion::Present(expected) => publish_replace(temp, path, &expected, limit)?,
-    };
-    sync_dir(parent);
-    let meta = file.metadata()?;
+        ExternalVersion::Present(expected) => {
+            dir.publish_replace(temp, name, path, bytes, &expected, limit, hook)?;
+        }
+    }
+    dir.sync();
+    let meta = temp.file.metadata()?;
     Ok(Fingerprint::from_metadata(&meta, bytes))
 }
 
-/// Linux: swap the files atomically, then verify what was displaced.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn publish_replace(
-    temp: tempfile::NamedTempFile,
-    path: &Path,
-    expected: &Fingerprint,
-    limit: usize,
-) -> Result<File, WriteError> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
+#[cfg(unix)]
+mod publish {
+    //! Handle-anchored publication: the parent folder is opened once and
+    //! every create, rename, exchange and removal is relative to it.
+
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+    use std::io::{self, Read, Seek};
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::path::{Path, PathBuf};
+
+    use rustix::fs::{AtFlags, Mode, OFlags};
     use rustix::io::Errno;
-    // Handle to our new file; after the exchange it lives at `path`.
-    let published = temp.as_file().try_clone()?;
-    match renameat_with(CWD, temp.path(), CWD, path, RenameFlags::EXCHANGE) {
-        Ok(()) => {}
-        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-            // Filesystem without exchange support: portable path.
-            return publish_rename(temp, path, expected);
+
+    use super::{ExternalVersion, Fingerprint, SaveHook, SaveStage, WriteError, content_hash};
+
+    #[derive(Debug)]
+    pub(super) struct Folder {
+        fd: OwnedFd,
+        path: PathBuf,
+        id: (u64, u64),
+    }
+
+    /// Our temporary file: its handle, its name in the folder and its
+    /// identity (device, inode).
+    #[derive(Debug)]
+    pub(super) struct Temp {
+        pub(super) file: File,
+        pub(super) name: OsString,
+        id: (u64, u64),
+    }
+
+    fn id_of(stat: &rustix::fs::Stat) -> (u64, u64) {
+        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+        (stat.st_dev as u64, stat.st_ino as u64)
+    }
+
+    impl Folder {
+        pub(super) fn open(parent: &Path) -> Result<Self, WriteError> {
+            let fd = rustix::fs::open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| match err {
+                Errno::LOOP | Errno::MLINK | Errno::NOTDIR => WriteError::Unsafe(
+                    "the folder is now a link or not a folder; refusing to follow it".into(),
+                ),
+                other => WriteError::Io(other.into()),
+            })?;
+            let id = id_of(&rustix::fs::fstat(&fd).map_err(io::Error::from)?);
+            let folder = Self {
+                fd,
+                path: parent.to_path_buf(),
+                id,
+            };
+            if !folder.still_at_path() {
+                return Err(WriteError::Unsafe(
+                    "the folder changed while it was being opened".into(),
+                ));
+            }
+            Ok(folder)
         }
-        Err(err) => return Err(WriteError::Io(err.into())),
+
+        /// Whether the folder path still names the folder we opened.
+        pub(super) fn still_at_path(&self) -> bool {
+            rustix::fs::lstat(&self.path).is_ok_and(|s| id_of(&s) == self.id)
+        }
+
+        pub(super) fn path_of(&self, name: &OsStr) -> PathBuf {
+            self.path.join(name)
+        }
+
+        fn id_at(&self, name: &OsStr) -> Option<(u64, u64)> {
+            rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .ok()
+                .map(|s| id_of(&s))
+        }
+
+        pub(super) fn create_temp(&self, target: &OsStr) -> io::Result<Temp> {
+            use std::hash::{BuildHasher, Hasher};
+            let state = std::collections::hash_map::RandomState::new();
+            for attempt in 0u32..16 {
+                let mut hasher = state.build_hasher();
+                hasher.write_u32(attempt);
+                hasher.write_u128(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos()),
+                );
+                let mut name = OsString::from(".");
+                name.push(target);
+                name.push(format!(".{:016x}.sorite-save", hasher.finish()));
+                match rustix::fs::openat(
+                    &self.fd,
+                    name.as_os_str(),
+                    OFlags::RDWR
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                ) {
+                    Ok(fd) => {
+                        let file = File::from(fd);
+                        let id = id_of(&rustix::fs::fstat(&file)?);
+                        return Ok(Temp { file, name, id });
+                    }
+                    Err(Errno::EXIST) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a unique temporary file",
+            ))
+        }
+
+        /// Remove `name` only if it is still the file with identity `id`.
+        fn remove_if(&self, name: &OsStr, id: (u64, u64)) -> bool {
+            self.id_at(name) == Some(id)
+                && rustix::fs::unlinkat(&self.fd, name, AtFlags::empty()).is_ok()
+        }
+
+        pub(super) fn discard_temp(&self, temp: &Temp) {
+            if !self.remove_if(&temp.name, temp.id) {
+                log::warn!(
+                    "left temporary file {} in place",
+                    self.path_of(&temp.name).display()
+                );
+            }
+        }
+
+        pub(super) fn preserve_metadata(
+            &self,
+            temp: &File,
+            name: &OsStr,
+        ) -> Result<(), WriteError> {
+            use std::os::unix::fs::PermissionsExt;
+            let target = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io::Error::from)?;
+            let ours = rustix::fs::fstat(temp).map_err(io::Error::from)?;
+            if ours.st_uid != target.st_uid || ours.st_gid != target.st_gid {
+                // Changing the owner needs privileges; changing the group
+                // needs membership. Fail closed rather than silently
+                // change ownership.
+                std::os::unix::fs::fchown(temp, Some(target.st_uid), Some(target.st_gid)).map_err(
+                    |err| {
+                        WriteError::Unsafe(format!(
+                            "cannot keep the file's owner and group ({err}); save a copy instead"
+                        ))
+                    },
+                )?;
+            }
+            // After chown, which may clear set-id bits.
+            #[allow(clippy::useless_conversion)]
+            let mode = u32::from(target.st_mode) & 0o7777;
+            temp.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            Ok(())
+        }
+
+        pub(super) fn publish_new(&self, temp: &Temp, name: &OsStr) -> io::Result<()> {
+            // A hard link fails if the name exists; then the temporary
+            // name is removed. Works on every Unix filesystem with links.
+            rustix::fs::linkat(
+                &self.fd,
+                temp.name.as_os_str(),
+                &self.fd,
+                name,
+                AtFlags::empty(),
+            )
+            .map_err(io::Error::from)?;
+            if !self.remove_if(&temp.name, temp.id) {
+                log::warn!("left temporary link {}", self.path_of(&temp.name).display());
+            }
+            Ok(())
+        }
+
+        pub(super) fn sync(&self) {
+            if let Err(err) = rustix::fs::fsync(&self.fd) {
+                log::warn!("could not flush directory {}: {err}", self.path.display());
+            }
+        }
+
+        /// Read the file at `name` (no link followed, bounded).
+        fn read_at(&self, name: &OsStr, limit: usize) -> Option<(Fingerprint, (u64, u64))> {
+            let fd = rustix::fs::openat(
+                &self.fd,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?;
+            let file = File::from(fd);
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.len() > limit as u64 {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            (&file)
+                .take(limit as u64 + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            let id = id_of(&rustix::fs::fstat(file.as_fd()).ok()?);
+            Some((Fingerprint::from_metadata(&meta, &bytes), id))
+        }
+
+        /// Whether our temporary file still holds exactly `bytes`.
+        fn holds(file: &File, bytes: &[u8]) -> bool {
+            let mut file = file;
+            let mut read = Vec::with_capacity(bytes.len());
+            file.rewind().is_ok()
+                && file
+                    .take(bytes.len() as u64 + 1)
+                    .read_to_end(&mut read)
+                    .is_ok()
+                && read.len() == bytes.len()
+                && content_hash(&read) == content_hash(bytes)
+        }
+
+        fn kept(&self, name: &OsStr, what: &str) -> WriteError {
+            WriteError::Io(io::Error::other(format!(
+                "another program changed the file during the save; {what} was kept at {}",
+                self.path_of(name).display()
+            )))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn publish_replace(
+            &self,
+            temp: &Temp,
+            name: &OsStr,
+            path: &Path,
+            bytes: &[u8],
+            expected: &Fingerprint,
+            limit: usize,
+            hook: SaveHook<'_>,
+        ) -> Result<(), WriteError> {
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            {
+                use rustix::fs::{RenameFlags, renameat_with};
+                let tmp = temp.name.as_os_str();
+                match renameat_with(&self.fd, tmp, &self.fd, name, RenameFlags::EXCHANGE) {
+                    Ok(()) => {
+                        return self.after_exchange(temp, name, path, bytes, expected, limit, hook);
+                    }
+                    // Filesystem without exchange support: portable path.
+                    Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
+                    Err(err) => {
+                        self.discard_temp(temp);
+                        return Err(WriteError::Io(err.into()));
+                    }
+                }
+            }
+            self.publish_rename(temp, name, path, expected, limit)
+        }
+
+        /// The new file is at `name`; the temporary name holds whatever
+        /// was displaced.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        #[allow(clippy::too_many_arguments)]
+        fn after_exchange(
+            &self,
+            temp: &Temp,
+            name: &OsStr,
+            path: &Path,
+            bytes: &[u8],
+            expected: &Fingerprint,
+            limit: usize,
+            hook: SaveHook<'_>,
+        ) -> Result<(), WriteError> {
+            use rustix::fs::{RenameFlags, renameat_with};
+            let tmp = temp.name.as_os_str();
+            let tmp_path = self.path_of(tmp);
+            // Errors from test hooks after publishing are ignored: the
+            // protocol must cope with whatever they did to the files.
+            let _ = hook(SaveStage::AfterExchange, path, &tmp_path);
+            let displaced = self.read_at(tmp, limit);
+            if let Some((fingerprint, id)) = displaced
+                && fingerprint.same_content(expected)
+            {
+                // The acknowledged old version: removing it is the save.
+                if !self.remove_if(tmp, id) {
+                    log::warn!("left the previous version at {}", tmp_path.display());
+                }
+                return Ok(());
+            }
+            // Not an allowed version: someone wrote in between.
+            let _ = hook(SaveStage::BeforeRollback, path, &tmp_path);
+            if self.id_at(name) != Some(temp.id) {
+                // Our file was itself replaced: the target holds a third
+                // version. Nothing is swapped or deleted.
+                return Err(self.kept(tmp, "the version it replaced"));
+            }
+            if let Err(err) = renameat_with(&self.fd, tmp, &self.fd, name, RenameFlags::EXCHANGE) {
+                return Err(WriteError::Io(io::Error::other(format!(
+                    "a concurrent change was detected and could not be restored ({err}); \
+                     the other version is at {}",
+                    tmp_path.display()
+                ))));
+            }
+            let _ = hook(SaveStage::AfterRollback, path, &tmp_path);
+            // Only our own, unmodified copy may be removed.
+            if self.id_at(tmp) == Some(temp.id) && Self::holds(&temp.file, bytes) {
+                self.discard_temp(temp);
+            } else {
+                return Err(self.kept(tmp, "a version that could not be identified"));
+            }
+            Err(WriteError::Conflict(displaced.map(|(fingerprint, _)| {
+                ExternalVersion::Present(fingerprint)
+            })))
+        }
+
+        /// Portable publish: re-verify the target's content, then rename
+        /// over it. Not a compare-and-swap.
+        fn publish_rename(
+            &self,
+            temp: &Temp,
+            name: &OsStr,
+            _path: &Path,
+            expected: &Fingerprint,
+            limit: usize,
+        ) -> Result<(), WriteError> {
+            match self.read_at(name, limit) {
+                Some((current, _)) if current.same_content(expected) => {}
+                current => {
+                    self.discard_temp(temp);
+                    return Err(WriteError::Conflict(
+                        current.map(|(f, _)| ExternalVersion::Present(f)),
+                    ));
+                }
+            }
+            rustix::fs::renameat(&self.fd, temp.name.as_os_str(), &self.fd, name).map_err(|err| {
+                self.discard_temp(temp);
+                WriteError::Io(err.into())
+            })
+        }
     }
-    // `temp.path()` now holds the file that was at `path`.
-    let displaced = match read_bounded(temp.path(), limit) {
-        Ok((_, fingerprint)) => Some(fingerprint),
-        Err(_) => None,
-    };
-    if displaced.is_some_and(|d| d.same_content(expected)) {
-        // Dropping `temp` removes the displaced old version.
-        drop(temp);
-        return Ok(published);
-    }
-    // Someone wrote in between: put their version back.
-    if let Err(err) = renameat_with(CWD, temp.path(), CWD, path, RenameFlags::EXCHANGE) {
-        let kept = temp.into_temp_path().keep().ok();
-        return Err(WriteError::Io(io::Error::other(format!(
-            "a concurrent change was detected and could not be restored ({err}); \
-             the other version is at {}",
-            kept.map_or_else(|| "an unknown path".into(), |p| p.display().to_string())
-        ))));
-    }
-    Err(WriteError::Conflict(
-        displaced.map(ExternalVersion::Present),
-    ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn publish_replace(
-    temp: tempfile::NamedTempFile,
-    path: &Path,
-    expected: &Fingerprint,
-    _limit: usize,
-) -> Result<File, WriteError> {
-    publish_rename(temp, path, expected)
-}
+#[cfg(not(unix))]
+mod publish {
+    //! Path-based publication (Windows and others): `std` offers no
+    //! handle-relative operations and the workspace forbids `unsafe`.
+    //! The folder is re-checked before publishing and the target's
+    //! content re-verified immediately before a rename that replaces it.
+    //! A writer racing that final rename can still lose its change.
 
-/// Portable publish: recheck metadata, then rename over the target.
-fn publish_rename(
-    temp: tempfile::NamedTempFile,
-    path: &Path,
-    expected: &Fingerprint,
-) -> Result<File, WriteError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && expected.same_metadata(&meta) => {}
-        _ => return Err(WriteError::Conflict(None)),
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{self, File};
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use super::{ExternalVersion, Fingerprint, SaveHook, WriteError};
+
+    #[derive(Debug)]
+    pub(super) struct Folder {
+        path: PathBuf,
     }
-    temp.persist(path).map_err(|err| WriteError::Io(err.error))
+
+    #[derive(Debug)]
+    pub(super) struct Temp {
+        pub(super) file: File,
+        pub(super) name: OsString,
+        path: tempfile::TempPath,
+    }
+
+    impl Folder {
+        pub(super) fn open(parent: &Path) -> Result<Self, WriteError> {
+            Ok(Self {
+                path: parent.to_path_buf(),
+            })
+        }
+
+        pub(super) fn still_at_path(&self) -> bool {
+            super::check_parent_dir(&self.path).is_ok()
+        }
+
+        pub(super) fn path_of(&self, name: &OsStr) -> PathBuf {
+            self.path.join(name)
+        }
+
+        pub(super) fn create_temp(&self, target: &OsStr) -> io::Result<Temp> {
+            let named = tempfile::Builder::new()
+                .prefix(&format!(".{}.", target.to_string_lossy()))
+                .suffix(".sorite-save")
+                .rand_bytes(12)
+                .tempfile_in(&self.path)?;
+            let (file, path) = named.into_parts();
+            let name = path
+                .file_name()
+                .map(OsStr::to_os_string)
+                .unwrap_or_default();
+            Ok(Temp { file, name, path })
+        }
+
+        pub(super) fn discard_temp(&self, temp: &Temp) {
+            if let Err(err) = fs::remove_file(&temp.path) {
+                log::warn!("left temporary file {}: {err}", temp.path.display());
+            }
+        }
+
+        pub(super) fn preserve_metadata(
+            &self,
+            temp: &File,
+            name: &OsStr,
+        ) -> Result<(), WriteError> {
+            let target = fs::symlink_metadata(self.path_of(name))?;
+            temp.set_permissions(target.permissions())?;
+            Ok(())
+        }
+
+        pub(super) fn publish_new(&self, temp: &Temp, name: &OsStr) -> io::Result<()> {
+            // Hard link then remove (tempfile's no-clobber persist).
+            fs::hard_link(&temp.path, self.path_of(name))?;
+            let _ = fs::remove_file(&temp.path);
+            Ok(())
+        }
+
+        pub(super) fn sync(&self) {}
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn publish_replace(
+            &self,
+            temp: &Temp,
+            name: &OsStr,
+            path: &Path,
+            _bytes: &[u8],
+            expected: &Fingerprint,
+            limit: usize,
+            _hook: SaveHook<'_>,
+        ) -> Result<(), WriteError> {
+            match super::observe(path, limit) {
+                Ok(ExternalVersion::Present(current)) if current.same_content(expected) => {}
+                current => {
+                    self.discard_temp(temp);
+                    return Err(WriteError::Conflict(current.ok()));
+                }
+            }
+            fs::rename(&temp.path, self.path_of(name)).map_err(|err| {
+                self.discard_temp(temp);
+                WriteError::Io(err)
+            })
+        }
+    }
 }
 
 /// Replace a file the application owns (configuration, trust store) with
@@ -428,6 +873,12 @@ fn check_parent(path: &Path) -> Result<&Path, WriteError> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| WriteError::Unsafe("path has no parent directory".into()))?;
+    check_parent_dir(parent)?;
+    Ok(parent)
+}
+
+/// The folder path must resolve to itself (no link anywhere in it).
+fn check_parent_dir(parent: &Path) -> Result<(), WriteError> {
     let resolved = crate::workspace::canonicalize(parent)?;
     if resolved != parent {
         return Err(WriteError::Unsafe(format!(
@@ -435,30 +886,6 @@ fn check_parent(path: &Path) -> Result<&Path, WriteError> {
             resolved.display()
         )));
     }
-    Ok(parent)
-}
-
-#[cfg(unix)]
-fn preserve_metadata(temp: &File, target: &Metadata) -> Result<(), WriteError> {
-    use std::os::unix::fs::MetadataExt;
-    let ours = temp.metadata()?;
-    if ours.uid() != target.uid() || ours.gid() != target.gid() {
-        // Changing the owner needs privileges; changing the group needs
-        // membership. Fail closed rather than silently change ownership.
-        std::os::unix::fs::fchown(temp, Some(target.uid()), Some(target.gid())).map_err(|err| {
-            WriteError::Unsafe(format!(
-                "cannot keep the file's owner and group ({err}); save a copy instead"
-            ))
-        })?;
-    }
-    // After chown, which may clear set-id bits.
-    temp.set_permissions(target.permissions())?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn preserve_metadata(temp: &File, target: &Metadata) -> Result<(), WriteError> {
-    temp.set_permissions(target.permissions())?;
     Ok(())
 }
 
@@ -510,6 +937,15 @@ fn open_no_follow(path: &Path) -> Result<File, ReadError> {
     Ok(file)
 }
 
+/// Open a regular file without following a final link (non-Unix users of
+/// [`crate::workspace_fs`]).
+#[cfg(not(unix))]
+pub(crate) fn open_no_follow_file(path: &Path) -> Result<File, ReadError> {
+    let file = open_no_follow(path)?;
+    check_regular(&file.metadata()?)?;
+    Ok(file)
+}
+
 #[cfg(not(any(unix, windows)))]
 fn open_no_follow(path: &Path) -> Result<File, ReadError> {
     Ok(File::open(path)?)
@@ -554,13 +990,13 @@ fn identity(_meta: &Metadata) -> Option<(u64, u64)> {
 }
 
 #[cfg(unix)]
-fn status_changed(meta: &Metadata) -> Option<(i64, i64)> {
+pub(crate) fn status_changed(meta: &Metadata) -> Option<(i64, i64)> {
     use std::os::unix::fs::MetadataExt;
     Some((meta.ctime(), meta.ctime_nsec()))
 }
 
 #[cfg(not(unix))]
-fn status_changed(_meta: &Metadata) -> Option<(i64, i64)> {
+pub(crate) fn status_changed(_meta: &Metadata) -> Option<(i64, i64)> {
     None
 }
 
@@ -617,6 +1053,20 @@ mod tests {
 
     fn present(path: &Path) -> ExternalVersion {
         observe(path, LIMIT).unwrap()
+    }
+
+    /// A save hook that runs `action` once, at `stage`.
+    fn at(
+        stage: SaveStage,
+        mut action: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> impl FnMut(SaveStage, &Path, &Path) -> io::Result<()> {
+        move |now, target, temp| {
+            if now == stage {
+                action(target, temp)
+            } else {
+                Ok(())
+            }
+        }
     }
 
     #[test]
@@ -871,9 +1321,13 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "created");
         // Appears between the check and the publish.
         let path2 = dir.path().join("race.txt");
-        let result = save_checked_with(&path2, b"mine", &[ExternalVersion::Missing], LIMIT, |p| {
-            fs::write(p, "theirs")
-        });
+        let result = save_checked_with(
+            &path2,
+            b"mine",
+            &[ExternalVersion::Missing],
+            LIMIT,
+            &mut at(SaveStage::BeforePublish, |p, _| fs::write(p, "theirs")),
+        );
         assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
         assert_eq!(fs::read_to_string(&path2).unwrap(), "theirs");
         assert_eq!(entries(dir.path()), ["new.txt", "race.txt"]);
@@ -885,8 +1339,13 @@ mod tests {
         let path = dir.path().join("a.txt");
         fs::write(&path, "base").unwrap();
         let known = present(&path);
-        let result =
-            save_checked_with(&path, b"mine", &[known], LIMIT, |p| fs::write(p, "theirs!"));
+        let result = save_checked_with(
+            &path,
+            b"mine",
+            &[known],
+            LIMIT,
+            &mut at(SaveStage::BeforePublish, |p, _| fs::write(p, "theirs!")),
+        );
         assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
         // On Linux the atomic exchange displaced and verified their version,
         // then swapped it back (ext4, tmpfs, btrfs and xfs support this).
@@ -905,9 +1364,15 @@ mod tests {
         let path = dir.path().join("a.txt");
         fs::write(&path, "base").unwrap();
         let known = present(&path);
-        let result = save_checked_with(&path, b"mine", &[known], LIMIT, |_| {
-            Err(io::Error::other("injected failure"))
-        });
+        let result = save_checked_with(
+            &path,
+            b"mine",
+            &[known],
+            LIMIT,
+            &mut at(SaveStage::BeforePublish, |_, _| {
+                Err(io::Error::other("injected failure"))
+            }),
+        );
         assert!(matches!(result, Err(WriteError::Io(_))));
         assert_eq!(fs::read_to_string(&path).unwrap(), "base");
         assert_eq!(entries(dir.path()), ["a.txt"]);
@@ -1017,5 +1482,161 @@ mod tests {
         replace_owned_file(&path, b"a = 2").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "a = 2");
         assert_eq!(entries(&dir.path().join("nested")), ["settings.toml"]);
+    }
+
+    /// Replace `path` atomically with a file holding `text`, as an editor
+    /// saving with rename would.
+    fn replace_with(path: &Path, text: &str) -> io::Result<()> {
+        let other = path.with_extension("other-writer");
+        fs::write(&other, text)?;
+        fs::rename(&other, path)
+    }
+
+    fn kept_versions(dir: &Path) -> Vec<String> {
+        let mut versions: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        versions.sort();
+        versions
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn third_version_written_during_rollback_is_never_deleted() {
+        // Writer A replaces the file before the exchange, so the save
+        // displaces A's version and must put it back. Writer B replaces
+        // our just-published file before the rollback. The old protocol
+        // swapped unconditionally and deleted B's version.
+        let dir = canonical_tempdir();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "base").unwrap();
+        let known = present(&path);
+        let mut hook = |stage, target: &Path, _: &Path| match stage {
+            SaveStage::BeforePublish => replace_with(target, "version A"),
+            SaveStage::BeforeRollback => replace_with(target, "version B"),
+            _ => Ok(()),
+        };
+        let result = save_checked_with(&path, b"mine", &[known], LIMIT, &mut hook);
+        let message = match result {
+            Err(WriteError::Io(err)) => err.to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert!(message.contains("was kept at"), "{message}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "version B");
+        // A's version survives at the reported location; ours (the
+        // buffer still holds it) is the only one not kept on disk.
+        assert_eq!(kept_versions(dir.path()), ["version A", "version B"]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn rollback_keeps_our_copy_if_someone_wrote_into_it() {
+        let dir = canonical_tempdir();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "base").unwrap();
+        let known = present(&path);
+        let mut hook = |stage, target: &Path, temp: &Path| match stage {
+            SaveStage::BeforePublish => replace_with(target, "version A"),
+            // A program that had our published file open writes into it
+            // after it was swapped back to the temporary name.
+            SaveStage::AfterRollback => fs::OpenOptions::new()
+                .write(true)
+                .open(temp)?
+                .write_all(b"MINE"),
+            _ => Ok(()),
+        };
+        let result = save_checked_with(&path, b"mine", &[known], LIMIT, &mut hook);
+        assert!(matches!(result, Err(WriteError::Io(_))), "{result:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "version A");
+        assert_eq!(kept_versions(dir.path()), ["MINE", "version A"]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn rollback_restores_the_other_version_and_removes_only_our_copy() {
+        let dir = canonical_tempdir();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "base").unwrap();
+        let known = present(&path);
+        let mut hook = at(SaveStage::BeforePublish, |target, _| {
+            replace_with(target, "version A")
+        });
+        let result = save_checked_with(&path, b"mine", &[known], LIMIT, &mut hook);
+        assert!(
+            matches!(result, Err(WriteError::Conflict(Some(_)))),
+            "{result:?}"
+        );
+        assert_eq!(kept_versions(dir.path()), ["version A"]);
+    }
+
+    // Only where publication exchanges the files (the hook stage does not
+    // exist on the portable path).
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn write_into_the_published_file_after_exchange_is_not_lost() {
+        let dir = canonical_tempdir();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "base").unwrap();
+        let known = present(&path);
+        let mut hook = at(SaveStage::AfterExchange, |target, _| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(target)?
+                .write_all(b"MINE")
+        });
+        let fingerprint = save_checked_with(&path, b"mine", &[known], LIMIT, &mut hook).unwrap();
+        // Their later write is on disk and noticed as an external change.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "MINE");
+        assert!(matches!(
+            probe(&path, &fingerprint, LIMIT),
+            Probe::Modified(Some(_)) | Probe::Unchanged
+        ));
+        assert_eq!(entries(dir.path()), ["a.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_replaced_before_publish_writes_nowhere() {
+        let root = canonical_tempdir();
+        let project = root.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let path = project.join("a.txt");
+        fs::write(&path, "base").unwrap();
+        let known = present(&path);
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("a.txt"), "base").unwrap();
+        let moved = root.path().join("moved");
+        let mut hook = at(SaveStage::BeforePublish, |_, _| {
+            fs::rename(&project, &moved)?;
+            std::os::unix::fs::symlink(&elsewhere, &project)
+        });
+        let result = save_checked_with(&path, b"mine", &[known], LIMIT, &mut hook);
+        assert!(matches!(result, Err(WriteError::Unsafe(_))), "{result:?}");
+        assert_eq!(fs::read_to_string(elsewhere.join("a.txt")).unwrap(), "base");
+        assert_eq!(fs::read_to_string(moved.join("a.txt")).unwrap(), "base");
+        assert_eq!(entries(&moved), ["a.txt"], "temporary file removed");
+        assert_eq!(entries(&elsewhere), ["a.txt"]);
+    }
+
+    #[test]
+    fn same_size_and_timestamp_with_different_content_is_a_conflict() {
+        let dir = canonical_tempdir();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "aaaa").unwrap();
+        let known = present(&path);
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut hook = at(SaveStage::BeforePublish, |target, _| {
+            fs::write(target, "bbbb")?;
+            fs::File::options()
+                .write(true)
+                .open(target)?
+                .set_modified(mtime)
+        });
+        let result = save_checked_with(&path, b"mine", &[known], LIMIT, &mut hook);
+        assert!(matches!(result, Err(WriteError::Conflict(_))), "{result:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "bbbb");
+        assert_eq!(entries(dir.path()), ["a.txt"]);
     }
 }

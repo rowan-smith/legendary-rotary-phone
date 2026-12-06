@@ -9,10 +9,14 @@
 
 use std::path::{Path, PathBuf};
 
-use ide_ai::context::{fingerprint, ignored_reason};
+use ide_ai::context::fingerprint;
 use ide_ai::edit::{EditPlan, LineEdit, check_relative};
 
 use crate::Ide;
+
+/// Closed files larger than this are not edited from a plan (the model
+/// could not have been shown more).
+const MAX_PLANNED_FILE_BYTES: usize = 256 * 1024;
 use crate::text::Revision;
 use crate::transaction::{ChangeTarget, EditProposal, FileChange, ProposalSource, TextChange};
 
@@ -31,15 +35,15 @@ impl Ide {
         let Some(root) = self.workspace().map(|w| w.root().to_path_buf()) else {
             return Err(vec!["no folder is open".into()]);
         };
-        let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let canonical_root = crate::workspace::canonicalize(&root).unwrap_or_else(|_| root.clone());
         let shared: Vec<(PathBuf, u64)> = shared
             .iter()
-            .filter_map(|(p, r)| Some((std::fs::canonicalize(p).ok()?, *r)))
+            .filter_map(|(p, r)| Some((crate::workspace::canonicalize(p).ok()?, *r)))
             .collect();
         let mut problems = Vec::new();
         let mut changes = Vec::new();
         for file in &plan.changes {
-            match self.planned_change(&root, &canonical_root, &shared, file) {
+            match self.planned_change(&root, &shared, file) {
                 Ok(change) => changes.push(change),
                 Err(problem) => problems.push(format!("{}: {problem}", file.path)),
             }
@@ -50,14 +54,15 @@ impl Ide {
                 problems.push(e.to_string());
                 continue;
             }
-            if let Some(reason) = ignored_reason(path) {
+            if let Some(reason) = self.ai_exclusion(path) {
                 problems.push(format!("{path}: refused ({reason})"));
                 continue;
             }
             let full = root.join(path);
             // The parent, where it exists, must resolve inside the folder.
             if let Some(parent) = nearest_existing(&full)
-                && !std::fs::canonicalize(&parent).is_ok_and(|p| p.starts_with(&canonical_root))
+                && !crate::workspace::canonicalize(&parent)
+                    .is_ok_and(|p| p.starts_with(&canonical_root))
             {
                 problems.push(format!("{path}: outside the folder"));
                 continue;
@@ -98,26 +103,34 @@ impl Ide {
     fn planned_change(
         &self,
         root: &Path,
-        canonical_root: &Path,
         shared: &[(PathBuf, u64)],
         file: &ide_ai::edit::PlannedFile,
     ) -> Result<FileChange, String> {
         check_relative(&file.path).map_err(|e| e.to_string())?;
-        if let Some(reason) = ignored_reason(&file.path) {
+        if let Some(reason) = self.ai_exclusion(&file.path) {
             return Err(format!("refused ({reason})"));
         }
+        // Resolved like a shared file: lexically inside the workspace, no
+        // component followed through a link.
+        let files = crate::workspace_fs::WorkspaceFs::open(root)
+            .map_err(|e| format!("the folder cannot be read: {e}"))?;
+        let rel = files
+            .relative(Path::new(&file.path))
+            .map_err(|_| "outside the folder".to_owned())?;
         let requested = root.join(&file.path);
-        let canonical = std::fs::canonicalize(&requested)
-            .map_err(|_| "does not exist (use new_files for new files)".to_owned())?;
-        if !canonical.starts_with(canonical_root) {
-            return Err("outside the folder (or a link that leads outside it)".into());
+        let canonical = files.join(&rel);
+        if let Err(e) = self.share_path(&canonical) {
+            return Err(format!("refused ({e})"));
         }
-        let shown = canonical
-            .strip_prefix(canonical_root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        if let Some(reason) = ignored_reason(&shown) {
-            return Err(format!("refused ({reason})"));
+        match files.check_file(&rel) {
+            Ok(true) => {}
+            Ok(false) => return Err("does not exist (use new_files for new files)".into()),
+            Err(crate::workspace_fs::AccessError::Link) => {
+                return Err(
+                    "a link, which is never followed (it could lead outside the folder)".into(),
+                );
+            }
+            Err(e) => return Err(format!("cannot be read: {e}")),
         }
         let Some(&(_, shared_revision)) = shared.iter().find(|(p, _)| *p == canonical) else {
             return Err("was not shared with the model, so it cannot be changed".into());
@@ -128,11 +141,7 @@ impl Ide {
                 file.revision
             ));
         }
-        let open = self.documents().find(|d| {
-            std::fs::canonicalize(&d.path)
-                .ok()
-                .is_some_and(|p| p == canonical)
-        });
+        let open = self.documents().find(|d| d.path == canonical);
         let (target, text) = match open {
             Some(doc) => {
                 if doc.revision().0 != shared_revision {
@@ -147,8 +156,10 @@ impl Ide {
                 )
             }
             None => {
-                let text = std::fs::read_to_string(&canonical)
+                let bytes = files
+                    .read(&rel, MAX_PLANNED_FILE_BYTES, &|| false)
                     .map_err(|e| format!("cannot be read: {e}"))?;
+                let text = String::from_utf8(bytes).map_err(|_| "is not a text file".to_owned())?;
                 if fingerprint(&text) != shared_revision {
                     return Err("changed on disk since it was shared; ask again".into());
                 }

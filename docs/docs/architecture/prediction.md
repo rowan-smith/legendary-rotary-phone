@@ -4,7 +4,7 @@ title: Predictive debugging
 
 # Predictive debugging
 
-While the debugger is paused, Axiom shows what the next statements of the paused function will do: values assigned, which way a condition goes, which branch cannot run, what the function returns and where it will fail. It works this out from the source and the values the debugger already shows. **Nothing runs**: no evaluation, no call, no step, no network, and no AI.
+While the debugger is paused, Sorite shows what the next statements of the paused function will do: values assigned, which way a condition goes, which branch cannot run, what the function returns and where it will fail. It works this out from the source and the values the debugger already shows. **Nothing runs**: no evaluation, no call, no step, no network, and no AI.
 
 It is on by default and works with AI turned off. Turn it off in the Debug panel (**Predict next steps**), for one language there, or in `settings.toml`:
 
@@ -68,7 +68,7 @@ Each language has its own interpreter over its Tree-sitter syntax, starting at t
 | Not modelled | macros, `match`, references, shifts, `as`, floats | `char`, floats, `decimal`, nullable value types, shifts, casts | floats, `str`, `**`, shifts, `is` between integers |
 
 :::note Assumptions are shown
-Build settings are not read yet, so Rust overflow and C# overflow outside an explicit context are reported as unknown. `usize` is taken to be the width of the computer running Axiom. A Python value whose type debugpy names `int` is taken to be the built-in `int`.
+Build settings are not read yet, so Rust overflow and C# overflow outside an explicit context are reported as unknown. `usize` is taken to be the width of the computer running Sorite. A Python value whose type debugpy names `int` is taken to be the built-in `int`.
 :::
 
 ## Testing

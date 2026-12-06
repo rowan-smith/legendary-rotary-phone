@@ -491,7 +491,7 @@ impl AxiomApp {
             }
         }
         self.notify(Notice::Info(
-            "Debugger state may be shared with AI when you ask, until you close Axiom, switch folders, change permissions or choose AI: Stop Sharing Debugger State.".into(),
+            "Debugger state may be shared with AI when you ask, until you close Sorite, switch folders, change permissions or choose AI: Stop Sharing Debugger State.".into(),
         ));
     }
 

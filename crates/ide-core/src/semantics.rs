@@ -1389,7 +1389,7 @@ impl Ide {
                         title: c.title.clone(),
                         kind: None,
                         preferred: false,
-                        disabled: Some("runs a server command, which Axiom does not do".into()),
+                        disabled: Some("runs a server command, which Sorite does not do".into()),
                     },
                     CodeActionOrCommand::CodeAction(a) => CodeActionItem {
                         title: a.title.clone(),
@@ -1397,7 +1397,7 @@ impl Ide {
                         preferred: a.is_preferred == Some(true),
                         disabled: a.disabled.as_ref().map(|d| d.reason.clone()).or_else(|| {
                             (a.edit.is_none() && a.command.is_some() && a.data.is_none())
-                                .then(|| "runs a server command, which Axiom does not do".into())
+                                .then(|| "runs a server command, which Sorite does not do".into())
                         }),
                     },
                 })
@@ -1421,7 +1421,7 @@ impl Ide {
         let action = match menu.actions.get(index).ok_or("no such action")? {
             CodeActionOrCommand::Command(c) => {
                 return Err(format!(
-                    "“{}” runs a server command, which Axiom does not do",
+                    "“{}” runs a server command, which Sorite does not do",
                     c.title
                 ));
             }
@@ -1459,7 +1459,7 @@ impl Ide {
     ) {
         let Some(edit) = &action.edit else {
             events.push(IdeEvent::Notice(Notice::Warning(format!(
-                "“{}” has no edit Axiom can apply",
+                "“{}” has no edit Sorite can apply",
                 action.title
             ))));
             return;

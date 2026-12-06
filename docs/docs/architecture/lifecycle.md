@@ -51,7 +51,7 @@ The UI thread owns the documents. Everything slow runs elsewhere and comes back 
 
 | Work | Where | Applied only if |
 |---|---|---|
-| Open, reload, save, external-change check, directory listing | file pool (2 threads, 64 jobs in flight, 256 MiB of queued save text) | the workspace is the same, and for a reload the buffer was not edited meanwhile |
+| Open, reload, save, external-change check, directory listing | file pool (2 threads, 64 jobs in flight, 256 MiB of queued save and recovery text, 512 MiB reserved by reads whose result is not yet taken) | the workspace is the same, and for a reload the buffer was not edited meanwhile |
 | Parsing and highlighting | syntax worker | it is the latest result; older ones are shifted through later edits |
 | Language-server start | connection thread | the service generation still matches |
 | Go to definition | language server | the request ticket still matches |
@@ -72,6 +72,8 @@ sequenceDiagram
 - **Reloading** is dropped if the buffer changed while the file was read; an automatic reload then reports the conflict instead.
 - **Diagnostics** must match the LSP version when the server sends one. Without a version they are shown as received, never shifted onto newer text, and cleared on the next edit. Positions are converted strictly from UTF-16; a position outside the document is dropped, not clamped.
 - **LSP versions** are derived from the revision. Before one would exceed `i32::MAX`, the document is closed and reopened on the server at version 0.
+
+Two fixed pools do the work. The **file pool** (two workers) opens, reloads, saves, probes and lists folders. The **scan pool** (one worker) runs long scans: Find in Files, quick-open listing, project discovery and agent `list_files` / `search_text`. A slow scan therefore never holds an open or a save. Both pools share one cap on jobs in flight; a full queue refuses new work with "try again shortly". Memory is bounded by bytes, not only job counts: saves and recovery writes count the text they hold, and opens, reloads and change checks reserve their read limit (a check, the size it expects) until the result is taken, so documents waiting in the result queue cannot grow without bound. A single job larger than a budget still runs when nothing else holds it. Cancellation is checked between folder entries, reads and every few hundred lines; a single slow kernel call (a stalled network share) is not interrupted, so a cancelled scan can hold its worker until that call returns.
 
 Headless callers (tests, the benchmark tool) keep synchronous `open_file`, `save`, `reload` and `check_external_changes`, plus `wait_for_syntax` and `wait_for_background`.
 
@@ -115,14 +117,26 @@ The explorer's context menu and header offer **New File…**, **New Folder…**,
 
 While a document has unsaved changes, a copy is written to the user config directory (`recovery/`), at most every 2 s per document, off the UI thread.
 
-- The directory is private (`0700`) and each entry is a private file (`0600`) created atomically. An entry records the workspace, path (or *untitled*), the content fingerprint of the disk version it was based on, and the time.
-- Saving, discarding on close, or undoing back to the saved text removes the entry. A crash leaves it.
-- Opening the folder again offers **Recover** or **Discard** for its entries. Recovering never writes to disk. If the file still has the version the copy was based on, it opens with the recovered text as unsaved changes. If the file changed since, the copy opens as a new untitled buffer with a warning, so both versions can be compared.
-- The store is bounded: 64 entries, 16 MiB per entry, and 14 days. Older or excess entries are pruned at startup.
+- Each copy is **one record** (`<key>.rec`): a header with the workspace, path (or *untitled*), the content fingerprint of the disk version it was based on, the time, and the text's length and hash, followed by the text. It is published by one atomic rename, so metadata and text always agree; a record whose text does not match its hash is refused as damaged. Records from the previous two-file format are still recovered.
+- The directory is private (`0700`, refused if it is a link) and each record a private file (`0600`).
+- **Ordered per record.** A write or removal starts only after the previous job for that record finished, so a slow worker can never bring back a copy that was discarded later. A failed write is reported once and retried; the copy on disk stays until a newer one is written.
+- Saving, discarding on close, or undoing back to the saved text removes the record. A crash leaves it.
+- Opening the folder again offers **Recover** or **Discard** for its records. Recovering never writes to disk. If the file still has the version the copy was based on, it opens with the recovered text as unsaved changes. If the file changed since, the copy opens as a new untitled buffer with a warning, so both versions can be compared.
+- **Bounded.** 64 records, 16 MiB each, 256 MiB in total and 14 days for earlier sessions' records, pruned at startup (oldest first). When this session's own copies would exceed the total, newer copies are not written and a warning says so; existing copies are kept. Listing reads at most 64 KiB of each record and 4 096 directory entries; recovering one reads at most its size limit.
+
+### Several windows
+
+Each running instance owns its records (keyed by its session) and holds `recovery/<session>.lock` while it runs. Another instance never offers, prunes or removes a running instance's records; when that instance exits or crashes the operating system releases the lock and its records become recoverable. Two windows editing the same file therefore keep separate copies, and the user chooses which to recover.
+
+Trust decisions are re-read under a lock (`trust.lock`) and merged before every change, and re-read when a folder opens, so one window never silently restores a permission another revoked. A denial made in a running window stays in effect there until that folder is explicitly allowed again in that window, even if another window allows it; revocation does not reach a window that is already open on that folder until its next trust change or folder open. Settings and AI history are last-writer-wins between windows.
+
+### Saves in flight
+
+While a background save of a document is running, saving it again synchronously (Save, Save As, Overwrite) and renaming or deleting it or a folder containing it are refused with "still being saved"; a further background save is queued after it. This keeps a running save from publishing out of order or recreating a file at its old path.
 
 ## Workspace search and replace
 
-- **Find in Files** walks the open folder on the file pool. It uses the explorer's exclusions, never follows symbolic links, skips binary and non-UTF-8 files, and is bounded: 50 000 files, 2 MiB per file, 5 000 matches and a depth of 32. A truncated search says why.
+- **Find in Files** walks the open folder on the scan pool. It uses the explorer's exclusions, never follows symbolic links, skips binary and non-UTF-8 files, and is bounded: 50 000 files, 200 000 entries of any kind, 2 MiB per file, 512 MiB read in total, 5 000 matches and a depth of 32. Folders waiting to be visited hold no open handle, so open handles stay within the depth. A truncated search says why.
 - Starting another search, opening another folder or pressing **Stop** cancels it. Results of an older search are dropped.
 - Search reads files from disk, so unsaved text in open documents is not searched.
 - **Replace All…** builds a [transaction](../adr/0016-shared-edit-transactions.md) proposal whose edits expect the text that was found. The review dialog lets you accept or reject files and single edits. Accepted edits go into buffers as one undo step per file, and nothing is saved. An edit whose text changed since the search (on disk or in an unsaved buffer) is refused rather than applied in the wrong place.

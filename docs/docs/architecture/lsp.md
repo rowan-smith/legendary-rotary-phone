@@ -40,6 +40,7 @@ Requests the server sends to the client are answered by the reader thread so the
 | Document sync | Incremental when the server supports it, otherwise full text; `didSave` is sent so rust-analyzer runs `cargo check`. |
 | Versions | Derived from the document revision; diagnostics for an older version are dropped; unversioned diagnostics are cleared on the next edit; near `i32::MAX` the document is reopened at 0. |
 | Semantic results | Carry the service generation; applied only if the [request ticket](./lifecycle.md#background-work-and-stale-results) still matches. A newer request of the same kind cancels the older one with `$/cancelRequest`. |
+| File URIs | Sent with an uppercase Windows drive letter. A URI a server sends back is given one spelling before it is compared (rust-analyzer lowercases the drive letter; some servers encode its colon as `%3A`). |
 | Locations | `Location`, `Location[]` and `LocationLink[]` are accepted; one result opens directly, several open a picker. |
 | Server-initiated edits | `workspace/applyEdit` is not advertised and is answered with `MethodNotFound`. |
 | Timeouts | Initialisation 60 s, requests 10 s; an expired request is completed once and `$/cancelRequest` is sent. |
@@ -109,9 +110,9 @@ Each feature is sent only if the server advertises it (an explicit `false` count
 | Quick fix | `codeAction`, `codeAction/resolve` | Picker, preferred first | After review |
 | Diagnostics | `publishDiagnostics` | Squiggles, problems panel grouped by file | None |
 
-Where Axiom differs from what servers may offer:
+Where Sorite differs from what servers may offer:
 
-| Server offers | Axiom does |
+| Server offers | Sorite does |
 |---|---|
 | Commands (`command` on code actions, `workspace/executeCommand`) | Never runs them; command-only actions are listed as unavailable. |
 | Resource operations in a `WorkspaceEdit` (create, rename, delete files) | Refuses the whole edit. |

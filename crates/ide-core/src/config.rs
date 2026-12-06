@@ -109,6 +109,11 @@ pub struct AiSettings {
     /// Inline (ghost text) suggestions.
     #[serde(default, skip_serializing_if = "AiInlineSettings::is_default")]
     pub inline: AiInlineSettings,
+    /// Workspace paths never shared with a model, in addition to the
+    /// built-in version-control, build, dependency and secret-file rules
+    /// (see `ide_ai::context::excluded_by` for the pattern syntax).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
 }
 
 /// `[ai.inline]`: ghost text. Suggestions always need a per-folder opt-in
@@ -210,6 +215,7 @@ impl AiSettings {
             routes: BTreeMap::new(),
             keep_history: false,
             inline: AiInlineSettings::default(),
+            exclude: Vec::new(),
         }
     }
 

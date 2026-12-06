@@ -165,6 +165,79 @@ fn parent_is_blocked(path: &Path) -> bool {
     false
 }
 
+/// Decisions for one permission around one workspace root; see
+/// [`TrustStore::scope_check`]. The nearest explicit decision applies to a
+/// path. Work that runs at a folder (a language server, a task, a debugger
+/// or a terminal) can reach everything below it, so it is also refused when
+/// a folder below it is explicitly denied: tools are not sandboxed, and a
+/// build at a parent can run a restricted child's code.
+#[derive(Debug, Clone)]
+pub struct ScopeCheck {
+    root: PathBuf,
+    permission: Permission,
+    decisions: Vec<(PathBuf, Decision)>,
+    unavailable: bool,
+}
+
+impl ScopeCheck {
+    fn decision(&self, path: &Path) -> Decision {
+        path.ancestors()
+            .find_map(|a| self.decisions.iter().find(|(p, _)| p == a).map(|(_, d)| *d))
+            .unwrap_or_else(|| self.permission.default_decision())
+    }
+
+    fn denied(&self, what: &str) -> String {
+        match self.permission {
+            Permission::WorkspaceExecution => {
+                format!("{what} is restricted; trust it to run its tools")
+            }
+            Permission::ExternalSharing => {
+                format!("sharing {what} with external services is turned off")
+            }
+        }
+    }
+
+    /// Whether content at `path` (a file or folder inside the root) may be
+    /// used under this permission: the root and the nearest decision for
+    /// `path` both allow it.
+    pub fn allows_path(&self, path: &Path) -> Result<(), String> {
+        if self.unavailable {
+            return Err(self.denied("this folder"));
+        }
+        if !path.starts_with(&self.root) {
+            return Err(format!("{} is outside the open folder", path.display()));
+        }
+        if self.decision(&self.root) != Decision::Granted {
+            return Err(self.denied("this folder"));
+        }
+        if self.decision(path) != Decision::Granted {
+            return Err(self.denied(&path.display().to_string()));
+        }
+        Ok(())
+    }
+
+    /// Whether work may run (or read) at folder `scope`: as
+    /// [`ScopeCheck::allows_path`], and no folder below `scope` is
+    /// explicitly denied.
+    pub fn allows_scope(&self, scope: &Path) -> Result<(), String> {
+        self.allows_path(scope)?;
+        if let Some((nested, _)) = self
+            .decisions
+            .iter()
+            .find(|(p, d)| *d == Decision::Denied && p.starts_with(scope) && p.as_path() != scope)
+        {
+            return Err(format!(
+                "{} inside {} is restricted, and tools started at {} could reach it; \
+                 open or trust that folder separately",
+                nested.display(),
+                scope.display(),
+                scope.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl TrustStore {
     /// Load the store. A missing file means no decisions; an unreadable,
     /// invalid or newer-format file is an error, and callers should use
@@ -288,6 +361,24 @@ impl TrustStore {
         }
     }
 
+    /// A snapshot of the decisions that matter for work in `root`, to
+    /// check the actual scope of that work (service root, task working
+    /// folder, program, shared file) on any thread.
+    pub fn scope_check(&self, root: &Path, permission: Permission) -> ScopeCheck {
+        let decisions = self
+            .decisions
+            .iter()
+            .filter(|(path, _)| root.starts_with(path) || path.starts_with(root))
+            .filter_map(|(path, entry)| entry.get(permission).map(|d| (path.clone(), d)))
+            .collect();
+        ScopeCheck {
+            root: root.to_path_buf(),
+            permission,
+            decisions,
+            unavailable: self.unavailable.is_some(),
+        }
+    }
+
     /// Execution trust for `root`, which must be canonical.
     pub fn state(&self, root: &Path) -> TrustState {
         if self
@@ -301,7 +392,10 @@ impl TrustStore {
     }
 
     /// Grant `permission` for exactly `root`. Persisted first: if the
-    /// decision cannot be saved, nothing is granted.
+    /// decision cannot be saved, nothing is granted. The file is re-read
+    /// under a lock and only this decision changed, so decisions another
+    /// running instance saved meanwhile (including revocations) are kept,
+    /// never overwritten with this instance's older view.
     pub fn grant(&mut self, root: &Path, permission: Permission) -> Result<(), ConfigError> {
         if let Some(reason) = &self.unavailable {
             return Err(ConfigError::Parse {
@@ -309,7 +403,11 @@ impl TrustStore {
                 message: format!("{reason}; fix or remove it before granting trust"),
             });
         }
-        let mut next = self.decisions.clone();
+        let _lock = self.lock()?;
+        let mut next = Self::load(&self.path)?.decisions;
+        // Denials in effect here (even unsaved ones) are never undone by
+        // granting something else.
+        self.keep_denials(&mut next);
         next.entry(root.to_path_buf())
             .or_default()
             .set(permission, Decision::Granted);
@@ -321,7 +419,7 @@ impl TrustStore {
 
     /// Deny `permission` for exactly `root`. Takes effect immediately even
     /// if it cannot be saved; the error says the decision will not survive
-    /// a restart.
+    /// a restart. Merged with the file like [`TrustStore::grant`].
     pub fn deny(&mut self, root: &Path, permission: Permission) -> Result<(), ConfigError> {
         self.decisions
             .entry(root.to_path_buf())
@@ -330,9 +428,72 @@ impl TrustStore {
         if self.unavailable.is_some() {
             return Ok(()); // already fails closed; never overwrite the file
         }
-        self.persist(&self.decisions)?;
+        let _lock = self.lock()?;
+        // An unreadable file is left untouched for the user to inspect.
+        let mut next = Self::load(&self.path)?.decisions;
+        next.entry(root.to_path_buf())
+            .or_default()
+            .set(permission, Decision::Denied);
+        self.persist(&next)?;
+        // Adopt what other instances saved, keeping every denial in effect
+        // here (whatever the file says).
+        self.keep_denials(&mut next);
+        self.decisions = next;
         self.migrated = false;
         Ok(())
+    }
+
+    /// Re-read decisions saved by other instances (when a folder is
+    /// opened). An unreadable file makes the store unavailable: every
+    /// folder restricted, sharing off.
+    pub fn refresh(&mut self) {
+        if self.unavailable.is_some() {
+            return;
+        }
+        let loaded = self.lock().and_then(|_lock| Self::load(&self.path));
+        match loaded {
+            Ok(fresh) => {
+                let mut next = fresh.decisions;
+                self.keep_denials(&mut next);
+                self.decisions = next;
+                self.migrated = fresh.migrated;
+            }
+            Err(err) => *self = Self::unavailable(&self.path, err.to_string()),
+        }
+    }
+
+    /// Copy every denial in effect in this instance into `next`.
+    fn keep_denials(&self, next: &mut BTreeMap<PathBuf, Entry>) {
+        for (path, entry) in &self.decisions {
+            for p in [Permission::WorkspaceExecution, Permission::ExternalSharing] {
+                if entry.get(p) == Some(Decision::Denied) {
+                    next.entry(path.clone())
+                        .or_default()
+                        .set(p, Decision::Denied);
+                }
+            }
+        }
+    }
+
+    /// Exclusive lock serialising read-modify-write of the file between
+    /// instances (held briefly; released when dropped).
+    fn lock(&self) -> Result<fs::File, ConfigError> {
+        let lock_path = self.path.with_extension("lock");
+        let write_err = |source| ConfigError::Write {
+            path: lock_path.clone(),
+            source,
+        };
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(write_err)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(write_err)?;
+        file.lock().map_err(write_err)?;
+        Ok(file)
     }
 
     fn persist(&self, decisions: &BTreeMap<PathBuf, Entry>) -> Result<(), ConfigError> {
@@ -415,7 +576,8 @@ mod tests {
     fn permissions_are_independent() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = TrustStore::load(&dir.path().join("t.toml")).unwrap();
-        let root = Path::new("/p");
+        // Absolute on every platform (`/p` is not absolute on Windows).
+        let root = &dir.path().join("p");
         assert!(store.resolve(root, SHARE).is_granted(), "sharing default");
         store.deny(root, SHARE).unwrap();
         store.grant(root, EXEC).unwrap();
@@ -471,7 +633,7 @@ mod tests {
         let path = dir.path().join("trust.toml");
         fs::write(&path, "garbage = [").unwrap();
         let mut store = TrustStore::unavailable(&path, "unreadable".into());
-        let root = Path::new("/p");
+        let root = &dir.path().join("p");
         assert_eq!(store.state(root), TrustState::Restricted);
         assert!(!store.resolve(root, SHARE).is_granted());
         assert!(store.grant(root, EXEC).is_err());
@@ -492,7 +654,7 @@ mod tests {
         );
         let mut store = TrustStore::load(&dir.path().join("fresh.toml")).unwrap();
         store.path = blocker.join("trust.toml");
-        let root = Path::new("/p");
+        let root = &dir.path().join("p");
         assert!(store.grant(root, EXEC).is_err());
         assert_eq!(store.state(root), TrustState::Restricted, "not trusted");
 
@@ -502,5 +664,57 @@ mod tests {
         store.path = blocker.join("trust.toml");
         assert!(store.deny(root, EXEC).is_err(), "failure is reported");
         assert_eq!(store.state(root), TrustState::Restricted, "revoked anyway");
+    }
+
+    #[test]
+    fn another_instances_revocation_is_never_undone() {
+        // Two instances load the same file. One revokes; the other, still
+        // holding the old grant in memory, then grants something else.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.toml");
+        let x = dir.path().join("x");
+        let y = dir.path().join("y");
+        let mut first = TrustStore::load(&path).unwrap();
+        first.grant(&x, EXEC).unwrap();
+        let mut second = TrustStore::load(&path).unwrap();
+        assert!(second.resolve(&x, EXEC).is_granted());
+        first.deny(&x, EXEC).unwrap();
+        second.grant(&y, EXEC).unwrap();
+        let reloaded = TrustStore::load(&path).unwrap();
+        assert!(
+            !reloaded.resolve(&x, EXEC).is_granted(),
+            "silently re-granted"
+        );
+        assert!(reloaded.resolve(&y, EXEC).is_granted());
+        // The second instance adopted the revocation as well.
+        assert!(!second.resolve(&x, EXEC).is_granted());
+        // And a refresh picks up decisions saved elsewhere.
+        first.refresh();
+        assert!(first.resolve(&y, EXEC).is_granted());
+    }
+
+    #[test]
+    fn an_unsaved_denial_is_not_undone_by_a_later_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.toml");
+        let x = dir.path().join("x");
+        let y = dir.path().join("y");
+        let mut store = TrustStore::load(&path).unwrap();
+        store.grant(&x, EXEC).unwrap();
+        // Another program grants x in the file behind this instance's back
+        // after this instance denied it without being able to save.
+        store
+            .decisions
+            .entry(x.clone())
+            .or_default()
+            .set(EXEC, Decision::Denied);
+        store.grant(&y, EXEC).unwrap();
+        assert!(!store.resolve(&x, EXEC).is_granted());
+        assert!(
+            !TrustStore::load(&path)
+                .unwrap()
+                .resolve(&x, EXEC)
+                .is_granted()
+        );
     }
 }

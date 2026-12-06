@@ -334,6 +334,36 @@ fn background_work_is_bounded() {
     assert_eq!(ide.background_jobs(), 0);
 }
 
+/// Reads reserve their limit until the result is taken, so documents
+/// waiting in the result queue are bounded by bytes, not only by count;
+/// everything is released once results are applied.
+#[test]
+fn background_reads_and_writes_are_bounded_by_bytes() {
+    let f = fixture();
+    let limits = BackgroundLimits {
+        workers: 1,
+        // Room for one read at the document limit (64 MiB), not two.
+        max_read_bytes: 100 * 1024 * 1024,
+        ..BackgroundLimits::default()
+    };
+    let mut ide = ide_with(&f, &[], limits);
+    ide.open_workspace(&f.root).unwrap();
+    ide.occupy_background_for_test(Duration::from_millis(300));
+    assert!(ide.open_file_async(&f.root.join("src/lib.rs")).is_ok());
+    let refused = ide
+        .open_file_async(&f.root.join("src/main.rs"))
+        .unwrap_err();
+    assert_eq!(refused, ide_core::Busy::ReadBytes);
+    assert!(ide.background_bytes().1 >= 64 * 1024 * 1024);
+    let events = ide.wait_for_background(Duration::from_secs(10));
+    assert_eq!(navigations(&events), 1);
+    assert_eq!(ide.background_bytes(), (0, 0), "released when applied");
+    // Now there is room again.
+    assert!(ide.open_file_async(&f.root.join("src/main.rs")).is_ok());
+    ide.wait_for_background(Duration::from_secs(10));
+    assert_eq!(ide.background_bytes(), (0, 0));
+}
+
 #[test]
 fn diagnostics_use_strict_utf16_positions_and_unversioned_ones_are_cleared_on_edit() {
     let f = fixture();

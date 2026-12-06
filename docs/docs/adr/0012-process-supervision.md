@@ -31,3 +31,7 @@ Language servers were started with `std::process::Command` and stopped with `Chi
 ## Validation
 
 `crates/ide-process/tests/supervisor.rs` (child and grandchild termination, unrelated process untouched, graceful and forced stop, deadline, noisy output, blocked stdin, environment, shutdown) and `crates/ide-languages/tests/lsp_lifecycle.rs`; evidence in [Phase 2 validation](../roadmap/phase-2-validation.md).
+
+## Amendment (hardening 007): terminal sessions
+
+Terminals are spawned by `portable-pty` in a new session rather than by the supervisor, because the pseudo-terminal needs `setsid` and a controlling terminal. They are owned by `ide_process::session::SessionTree` under the same rule (signal only while the leader is unreaped): the shell's group is killed on close, and once the shell has exited the rest of the session is removed before it is reaped (all of it on Linux through `/proc` and pidfds; the leader's group elsewhere), on Windows through a kill-on-close job. Tests: `crates/ide-terminal/tests/pty.rs`. A Windows suspended start was investigated and not adopted: it needs `unsafe` Win32 calls.

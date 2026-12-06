@@ -18,6 +18,10 @@ on:
         type: choice
         options: [fast, deep, extended]
         default: deep
+      real_tools_other_os:
+        description: Also run the real-tool tests on macOS and Windows (advisory)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -176,13 +180,7 @@ jobs:
         # Each slice reports even when an earlier one failed.
         if: ${{ !cancelled() }}
         run: cargo test --locked -p ide-core --test rust_real -- --ignored
-      - name: .NET vertical slice against the real SDK and csharp-ls
-        # Each slice reports even when an earlier one failed.
-        if: ${{ !cancelled() }}
-        env:
-          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
-          DOTNET_NOLOGO: "1"
-        run: cargo test --locked -p ide-core --test dotnet_real -- --ignored
+      # dotnet_real runs in the dotnet-sdks job, once per pinned SDK.
       - name: Python vertical slice against a real interpreter and Pyright
         # Each slice reports even when an earlier one failed.
         if: ${{ !cancelled() }}
@@ -201,6 +199,146 @@ jobs:
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
           DOTNET_NOLOGO: "1"
         run: cargo test --locked -p axiom-desktop acceptance -- --ignored --test-threads=1
+
+  dotnet-sdks:
+    name: .NET SDK ${{ matrix.sdk }} (opt-in tests)
+    needs: plan
+    if: needs.plan.outputs.real_toolchains == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ["10.0", "11.0"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install the .NET SDK
+        id: sdk
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "${{ matrix.sdk }}.x"
+      - name: Install csharp-ls
+        run: |
+          dotnet tool install --global csharp-ls --version 0.28.0
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Pin the SDK for the test folders
+        # Runners preinstall several SDKs and dotnet picks the newest; the
+        # tests' folders live under TMPDIR, so a global.json there selects
+        # this leg's SDK. Fresh NuGet folder: the first build is cold.
+        env:
+          SDK: ${{ steps.sdk.outputs.dotnet-version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pinned" "$RUNNER_TEMP/nuget"
+          printf '{"sdk":{"version":"%s","rollForward":"latestPatch"}}\n' "$SDK" > "$RUNNER_TEMP/pinned/global.json"
+          echo "TMPDIR=$RUNNER_TEMP/pinned" >> "$GITHUB_ENV"
+          echo "NUGET_PACKAGES=$RUNNER_TEMP/nuget" >> "$GITHUB_ENV"
+          cd "$RUNNER_TEMP/pinned" && dotnet --version && dotnet --list-sdks
+      - uses: Swatinem/rust-cache@v2
+      - name: .NET vertical slice against the pinned SDK and csharp-ls
+        run: cargo test --locked -p ide-core --test dotnet_real -- --ignored
+
+  real-tools-other-os:
+    # Manual only (input real_tools_other_os), never part of CI result: a
+    # failure here is evidence to record, not a merge gate. Tools are the
+    # versions the Linux job pins, where the platform has a package.
+    name: Real tools (${{ matrix.os }}, manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.real_tools_other_os
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain pinned in rust-toolchain.toml and rust-analyzer
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup component add rust-analyzer
+      - name: Install the .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Install csharp-ls
+        shell: bash
+        run: |
+          dotnet tool install --global csharp-ls --version 0.28.0
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Install Python, pytest, debugpy and Pyright
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - shell: bash
+        run: |
+          python -m pip install pytest==9.1.1 debugpy==1.8.22
+          npm install --global pyright@1.1.414
+      - name: Debug adapters available on this platform
+        shell: bash
+        run: |
+          # macOS: lldb-dap ships with Xcode. netcoredbg has no arm64 macOS
+          # build, so .NET debugging is not attempted there.
+          # Windows: netcoredbg's win64 build. No pinned lldb-dap package, so
+          # Rust debugging is not attempted there.
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Only lldb-dap: Xcode's tool folder also holds a python3 that
+            # would shadow the one set up above.
+            mkdir -p "$RUNNER_TEMP/lldb"
+            ln -s "$(xcrun --find lldb-dap)" "$RUNNER_TEMP/lldb/lldb-dap"
+            echo "$RUNNER_TEMP/lldb" >> "$GITHUB_PATH"
+          else
+            curl -sSfL -o "$RUNNER_TEMP/netcoredbg.zip" \
+              https://github.com/Samsung/netcoredbg/releases/download/3.1.3-1062/netcoredbg-win64.zip
+            sha256sum "$RUNNER_TEMP/netcoredbg.zip"
+            unzip -q "$RUNNER_TEMP/netcoredbg.zip" -d "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/netcoredbg" >> "$GITHUB_PATH"
+          fi
+      - name: Tool versions
+        shell: bash
+        run: |
+          rustc --version; rust-analyzer --version; dotnet --version
+          python --version; pyright --version
+          if [ "$RUNNER_OS" = macOS ]; then lldb-dap --version || true; else netcoredbg --version || true; fi
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the tests
+        run: cargo test --locked -p ide-core -p axiom-desktop --no-run
+      - name: Rust against real Cargo and rust-analyzer
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p ide-core --test rust_real -- --ignored
+      - name: .NET against the real SDK and csharp-ls
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p ide-core --test dotnet_real -- --ignored
+      - name: Python against a real interpreter and Pyright
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p ide-core --test python_real -- --ignored
+      - name: Debugging with debugpy
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p ide-core --test debug_real -- --ignored debugpy
+      - name: Debugging with lldb-dap (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: cargo test --locked -p ide-core --test debug_real -- --ignored lldb_dap
+      - name: Debugging with netcoredbg (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: cargo test --locked -p ide-core --test debug_real -- --ignored netcoredbg
+      - name: Launch the desktop app and draw a first frame
+        # A native window on the runner's own display (no Xvfb). Windows
+        # runners have no OpenGL 2 driver, so a failure there is expected
+        # and recorded rather than hidden.
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo build --locked -p axiom-desktop
+          # No `timeout` on macOS: perl's alarm bounds the run instead.
+          AXIOM_CONFIG_DIR="$RUNNER_TEMP/axiom-config" perl -e 'alarm shift; exec @ARGV' 120 \
+            target/debug/axiom --perf-startup README.md
 
   dependencies:
     name: Licences and advisories
@@ -235,7 +373,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [plan, rust-linux, other-platforms, real-toolchains, dependencies, docs]
+    needs: [plan, rust-linux, other-platforms, real-toolchains, dotnet-sdks, dependencies, docs]
     if: always()
     runs-on: ubuntu-slim
     timeout-minutes: 5

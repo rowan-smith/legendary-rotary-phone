@@ -387,9 +387,9 @@ impl LanguageProvider for RustToolchain {
                 name: "cargo".into(),
                 guidance: match selected {
                     Some(channel) => format!(
-                        "This project selects Rust {channel}. Install it with rustup (https://rustup.rs): `rustup toolchain install {channel}`. Axiom never installs toolchains."
+                        "This project selects Rust {channel}. Install it with rustup (https://rustup.rs): `rustup toolchain install {channel}`. Sorite never installs toolchains."
                     ),
-                    None => "Install Rust with rustup (https://rustup.rs), then reopen the workspace. Axiom never installs toolchains.".into(),
+                    None => "Install Rust with rustup (https://rustup.rs), then reopen the workspace. Sorite never installs toolchains.".into(),
                 },
             }),
         }
@@ -776,7 +776,7 @@ impl LanguageProvider for RustDebug {
             .or_else(|| find_versioned_on_path("lldb-dap", path_var.as_deref()))
             .ok_or_else(|| {
                 ProviderError::Failed(
-                    "lldb-dap was not found on PATH. Install LLDB (LLVM 18 or newer) from your system packages or https://releases.llvm.org; Axiom does not download it.".into(),
+                    "lldb-dap was not found on PATH. Install LLDB (LLVM 18 or newer) from your system packages or https://releases.llvm.org; Sorite does not download it.".into(),
                 )
             })?;
         let cwd = match &config.request {

@@ -1220,14 +1220,24 @@ impl AgentRun {
                     .limits
                     .max_tool_output_bytes
                     .min(flight.def.limits.max_output_bytes);
-                if output.content.len() > cap {
-                    let mut end = cap;
-                    while !output.content.is_char_boundary(end) {
-                        end -= 1;
+                let truncate = |output: &mut ToolOutput| {
+                    if output.content.len() > cap {
+                        let mut end = cap;
+                        while !output.content.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        output.content.truncate(end);
+                        output.truncated = true;
                     }
-                    output.content.truncate(end);
-                    output.truncated = true;
-                }
+                };
+                // Every tool's output goes through the same heuristic
+                // redaction as chat context before the model sees it:
+                // bounded first, so the work is bounded, and again after,
+                // because a replacement can be longer than what it hides.
+                truncate(&mut output);
+                let (redacted, redactions) = crate::context::redact(&output.content);
+                output.content = redacted;
+                truncate(&mut output);
                 for file in &output.files {
                     self.files.insert(file.clone());
                 }
@@ -1235,9 +1245,13 @@ impl AgentRun {
                     self.debugger_revision = Some(revision);
                 }
                 let outcome = format!(
-                    "ok: {} items{}",
+                    "ok: {} items{}{}",
                     output.items,
-                    if output.truncated { ", truncated" } else { "" }
+                    if output.truncated { ", truncated" } else { "" },
+                    match redactions {
+                        0 => String::new(),
+                        n => format!(", {n} redacted"),
+                    }
                 );
                 (frame_output(&flight.def, &output), false, outcome)
             }

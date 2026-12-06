@@ -110,7 +110,8 @@ class Impact(unittest.TestCase):
 
     def test_transitive_dependants(self):
         self.assertEqual(sorted(ci.dependants(WS, {"ide-process"})),
-                         ["axiom-desktop", "axiom-perf", "ide-core", "ide-debug", "ide-languages", "ide-process"])
+                         ["axiom-desktop", "axiom-perf", "ide-core", "ide-debug", "ide-languages",
+                          "ide-process", "ide-terminal"])
         self.assertEqual(sorted(ci.dependants(WS, {"axiom-perf"})), ["axiom-perf"])
 
     def test_dev_dependencies_count(self):

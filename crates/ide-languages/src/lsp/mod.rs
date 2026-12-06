@@ -18,7 +18,7 @@ pub use manager::{
     LanguageServiceManager, ManagerEvent, ResourcePolicy, ServiceError, ServiceKey, ServiceState,
     ServiceStatus,
 };
-pub use uri::{path_to_uri, uri_to_path};
+pub use uri::{normalize_uri, path_to_uri, uri_to_path};
 
 pub use lsp_types;
 

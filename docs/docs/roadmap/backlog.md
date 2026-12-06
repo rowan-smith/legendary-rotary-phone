@@ -133,7 +133,7 @@ Phase 2 delivered P1-2, P1-5, P2-2, P3-1 and P3-2 on the development branch (see
 ### P1-7 Real language tools on macOS and Windows
 
 - **Outcome:** the polyglot acceptance tests (`cargo test -p axiom-desktop acceptance -- --ignored`) run in CI on macOS and Windows runners with the real servers, build tools and adapters.
-- **Why:** today they are verified on Linux only.
+- **Status:** the core real-tool tests pass on macOS and Windows in a manual CI job ([hardening task 010](./phase-2-hardening.md#010--real-platform-and-net-sdk-validation)); the desktop acceptance tests still run on Linux only.
 
 ### P1-8 Fonts for CJK and emoji
 
@@ -146,3 +146,25 @@ Phase 2 delivered P1-2, P1-5, P2-2, P3-1 and P3-2 on the development branch (see
 ### P2-5 Language-server context for AI
 
 - **Outcome:** Explain Symbol and the agent share the symbol's definition from the language server, not only the enclosing syntax node or nearby lines.
+
+## After the hardening pass
+
+Follow-ups recorded by the [Phase 2 hardening](./phase-2-hardening.md) pass:
+
+### P1-10 Asynchronous AI host reads and review preview
+
+- **Outcome:** AI context preparation, the agent's `read_range`, the transaction preview of closed files and the recovery listing run on background workers, with the same bounds.
+- **Why:** they are bounded but still block the UI thread on a slow disk or network share.
+
+### P1-11 Desktop validation on real macOS and Windows machines
+
+- **Outcome:** native launch, editing, IME, fonts and screen readers checked on real hardware; a software-rendering fallback where OpenGL 2 is missing (Windows CI runners have none).
+
+### P1-12 Terminal sessions on macOS and live revocation across windows
+
+- **Outcome:** terminal background jobs that leave the shell's group are removed on macOS; revoking trust in one window stops services in other windows on the same folder at once.
+
+### P2-6 Migrate internal identifiers to Sorite
+
+- **Outcome:** config directory, environment variables and ids renamed with the migration in [Names and identifiers](../development/naming.md), if and when the name is final.
+

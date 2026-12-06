@@ -33,6 +33,15 @@ use crate::documents::{DocumentId, Fingerprint, SaveError, read_document};
 /// Journal entries kept for multi-file undo.
 const MAX_JOURNAL: usize = 32;
 
+/// Files one proposal may touch.
+pub const MAX_PROPOSAL_FILES: usize = 1_000;
+/// Edits in one proposal, all files together.
+pub const MAX_PROPOSAL_EDITS: usize = 50_000;
+/// Inserted text in one proposal, all edits together.
+pub const MAX_PROPOSAL_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Closed files read from disk to plan one proposal, all together.
+pub const MAX_PROPOSAL_LOADED_BYTES: usize = 64 * 1024 * 1024;
+
 /// Who proposed a change, shown in the review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposalSource {
@@ -159,6 +168,8 @@ pub enum Conflict {
     NewFileEdit(String),
     #[error("{target}: {message}")]
     Unreadable { target: String, message: String },
+    #[error("{0}")]
+    TooLarge(String),
 }
 
 /// Which edits of a proposal the user accepted: `(change, edit)` indices.
@@ -215,6 +226,29 @@ pub struct FilePreview {
     pub path: PathBuf,
     pub is_new: bool,
     pub edits: Vec<EditPreview>,
+    /// The text this preview was computed from. [`Ide::apply_reviewed`]
+    /// refuses to apply to anything else.
+    pub basis: Basis,
+}
+
+/// The version of a target a preview showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// An open document at this revision.
+    Document(DocumentId, Revision),
+    /// A closed file with this content.
+    Disk(Fingerprint),
+    /// A file to be created.
+    New,
+}
+
+impl Basis {
+    fn matches(&self, other: &Basis) -> bool {
+        match (self, other) {
+            (Basis::Disk(a), Basis::Disk(b)) => a.same_content(b),
+            _ => self == other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +284,52 @@ impl Ide {
         accepted: Accepted<'_>,
     ) -> Result<TransactionId, Vec<Conflict>> {
         let plan = self.plan(proposal, accepted)?;
+        Ok(self.apply_plan(proposal, plan))
+    }
+
+    /// Apply the accepted edits of a proposal the user reviewed as
+    /// `reviewed` (from [`Ide::preview_proposal`]). Besides every check of
+    /// [`Ide::apply_proposal`], each file must still be exactly what its
+    /// preview showed: the same document revision, or the same content on
+    /// disk for a closed file, so a change on disk or in the editor during
+    /// the review cannot be edited blindly. On any conflict nothing changes.
+    pub fn apply_reviewed(
+        &mut self,
+        proposal: &EditProposal,
+        accepted: Accepted<'_>,
+        reviewed: &[FilePreview],
+    ) -> Result<TransactionId, Vec<Conflict>> {
+        let plan = self.plan(proposal, accepted)?;
+        let conflicts: Vec<Conflict> = plan
+            .iter()
+            .filter(|change| {
+                let now = self.basis(&change.resolved);
+                !reviewed
+                    .iter()
+                    .any(|p| p.change == change.change && p.basis.matches(&now))
+            })
+            .map(|change| Conflict::Stale(proposal.changes[change.change].target.label(self)))
+            .collect();
+        if !conflicts.is_empty() {
+            return Err(conflicts);
+        }
+        Ok(self.apply_plan(proposal, plan))
+    }
+
+    fn basis(&self, resolved: &Resolved) -> Basis {
+        match resolved {
+            Resolved::Open(id) => Basis::Document(
+                *id,
+                self.documents
+                    .get(id)
+                    .map_or(Revision(u64::MAX), |d| d.revision()),
+            ),
+            Resolved::Load { fingerprint, .. } => Basis::Disk(*fingerprint),
+            Resolved::New(_) => Basis::New,
+        }
+    }
+
+    fn apply_plan(&mut self, proposal: &EditProposal, plan: Vec<PlannedChange>) -> TransactionId {
         // From here on nothing can fail: every check is done.
         let mut documents = Vec::new();
         let mut opened = Vec::new();
@@ -306,7 +386,7 @@ impl Ide {
         if self.journal.records.len() > MAX_JOURNAL {
             self.journal.records.remove(0);
         }
-        Ok(id)
+        id
     }
 
     /// Transactions that can still be undone, newest last.
@@ -396,6 +476,7 @@ impl Ide {
                     path,
                     is_new,
                     edits,
+                    basis: self.basis(&change.resolved),
                 }
             })
             .collect())
@@ -406,6 +487,26 @@ impl Ide {
         proposal: &EditProposal,
         accepted: Accepted<'_>,
     ) -> Result<Vec<PlannedChange>, Vec<Conflict>> {
+        // Size limits first, before anything is read or converted.
+        let edits: usize = proposal.changes.iter().map(|c| c.edits.len()).sum();
+        let text: usize = proposal
+            .changes
+            .iter()
+            .flat_map(|c| &c.edits)
+            .map(|e| e.new_text.len())
+            .sum();
+        if proposal.changes.len() > MAX_PROPOSAL_FILES
+            || edits > MAX_PROPOSAL_EDITS
+            || text > MAX_PROPOSAL_TEXT_BYTES
+        {
+            return Err(vec![Conflict::TooLarge(format!(
+                "the change is too large to review ({} files, {edits} edits, {} KiB of new text; at most {MAX_PROPOSAL_FILES} files, {MAX_PROPOSAL_EDITS} edits and {} MiB)",
+                proposal.changes.len(),
+                text / 1024,
+                MAX_PROPOSAL_TEXT_BYTES / (1024 * 1024)
+            ))]);
+        }
+        let mut loaded = 0usize;
         let mut conflicts = Vec::new();
         let mut plan = Vec::new();
         let mut seen_docs = Vec::new();
@@ -424,6 +525,17 @@ impl Ide {
             }
             let label = change.target.label(self);
             match self.plan_change(&change.target, &edits, &label) {
+                Ok(planned)
+                    if matches!(&planned.resolved, Resolved::Load { text, .. } if {
+                        loaded += text.len_bytes();
+                        loaded > MAX_PROPOSAL_LOADED_BYTES
+                    }) =>
+                {
+                    return Err(vec![Conflict::TooLarge(format!(
+                        "the change touches more than {} MiB of closed files",
+                        MAX_PROPOSAL_LOADED_BYTES / (1024 * 1024)
+                    ))]);
+                }
                 Ok(mut planned) => {
                     planned.indices = planned.indices.iter().map(|i| chosen[*i].0).collect();
                     planned.change = change_index;

@@ -23,6 +23,7 @@ pub mod theme;
 pub mod tickets;
 pub mod trust;
 pub mod workspace;
+mod workspace_fs;
 
 pub use background::{BackgroundLimits, Busy};
 pub use session::{

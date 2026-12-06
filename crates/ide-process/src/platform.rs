@@ -55,13 +55,19 @@ mod imp {
 
     pub(crate) fn wait_then_reap(child: &mut Child, shared: &Shared) -> Option<ExitStatus> {
         let pid = Pid::from_child(child);
+        // Whether the root is known to be an unreaped zombie, so its group
+        // id cannot have been reused.
+        let mut zombie = false;
         #[cfg(not(target_os = "openbsd"))]
         loop {
             match rustix::process::waitid(
                 WaitId::Pid(pid),
                 WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
             ) {
-                Ok(_) => break,
+                Ok(_) => {
+                    zombie = true;
+                    break;
+                }
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(err) => {
                     log::warn!("waitid failed for {}: {err}", shared.pid);
@@ -70,9 +76,22 @@ mod imp {
             }
         }
         // The root is a zombie: the group id is still ours. Remove any
-        // descendants left in the group, then reap.
+        // descendants left in the group, then reap. If waiting failed the
+        // root may already be gone and its id reused: no signal is sent,
+        // and later kills are refused because the state says reaped.
         let mut state = crate::lock(&shared.state);
+        if !zombie {
+            // Stop signalling first, then wait without holding the lock:
+            // the root may still be running, and a caller's kill must not
+            // block on this thread.
+            state.reaped = true;
+            drop(state);
+            let status = child.wait().ok();
+            shared.changed.notify_all();
+            return status;
+        }
         let _ = kill_process_group(pid, Signal::KILL);
+        // A zombie: reaping does not block.
         let status = child.wait().ok();
         state.reaped = true;
         shared.changed.notify_all();

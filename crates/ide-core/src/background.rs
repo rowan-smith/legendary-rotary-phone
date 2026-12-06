@@ -9,6 +9,11 @@
 //! Bounds: a fixed number of threads, a cap on jobs submitted and not yet
 //! taken back, and a cap on bytes held by queued saves. Cancelled jobs that
 //! have not started are skipped.
+//!
+//! Long scans (workspace search, agent listing and search, project
+//! discovery) run on their own small pool, so a slow scan never holds the
+//! workers that open and save documents. Cancellation is checked between
+//! entries and reads; a single slow kernel call is not interrupted.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,8 +33,14 @@ pub struct BackgroundLimits {
     pub workers: usize,
     /// Jobs submitted and whose results were not yet taken.
     pub max_in_flight: usize,
-    /// Text held by saves that have not finished.
+    /// Text held by saves and recovery writes that have not finished.
     pub max_save_bytes: usize,
+    /// Bytes reserved by reads (open, reload, change probe) whose result
+    /// was not yet taken: each reserves its read limit (a probe, the size
+    /// it expects), so documents waiting in the result queue are bounded.
+    pub max_read_bytes: usize,
+    /// Workers for long scans, separate from `workers`.
+    pub scan_workers: usize,
 }
 
 impl Default for BackgroundLimits {
@@ -38,6 +49,8 @@ impl Default for BackgroundLimits {
             workers: 2,
             max_in_flight: 64,
             max_save_bytes: 256 * 1024 * 1024,
+            max_read_bytes: 512 * 1024 * 1024,
+            scan_workers: 1,
         }
     }
 }
@@ -90,8 +103,44 @@ pub(crate) enum Job {
     Search(crate::session::search::SearchJob),
     /// Write or remove a recovery snapshot.
     Recovery(crate::session::recovery::RecoveryJob),
+    /// List or search the workspace for an agent tool.
+    AgentScan(crate::ai_tools::ScanJob),
     /// Occupy a worker (tests: prove the caller never waits on workers).
     Delay(std::time::Duration),
+    /// Occupy a scan worker (tests).
+    DelayScan(std::time::Duration),
+}
+
+impl Job {
+    /// Text a write job holds until it finishes.
+    fn write_bytes(&self) -> usize {
+        match self {
+            Job::Save { snapshot, .. } => snapshot.rope.len_bytes(),
+            Job::Recovery(crate::session::recovery::RecoveryJob::Write { text, .. }) => {
+                text.rope.len_bytes()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Bytes a read job may produce, reserved until its result is taken.
+    fn read_bytes(&self) -> usize {
+        match self {
+            Job::Open { limit, .. } | Job::Reload { limit, .. } => *limit,
+            Job::Probe { known, limit, .. } => {
+                usize::try_from(known.len).unwrap_or(usize::MAX).min(*limit)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Runs on the scan pool rather than the file-work pool.
+    fn is_scan(&self) -> bool {
+        matches!(
+            self,
+            Job::Search(_) | Job::AgentScan(_) | Job::Discover { .. } | Job::DelayScan(_)
+        )
+    }
 }
 
 pub(crate) enum Outcome {
@@ -105,6 +154,7 @@ pub(crate) enum Outcome {
     ),
     FileOpDone(Result<(), String>),
     Searched(crate::session::search::SearchOutput),
+    AgentScanned(Result<ide_ai::tools::ToolOutput, ide_ai::tools::ToolError>),
     /// Cancelled before it started.
     Skipped,
 }
@@ -116,6 +166,8 @@ pub enum Busy {
     Queue,
     #[error("too much unsaved text is already being written; try again shortly")]
     SaveBytes,
+    #[error("too many files are already being read; try again shortly")]
+    ReadBytes,
     #[error("background file work is unavailable")]
     Stopped,
 }
@@ -128,10 +180,14 @@ struct Queued {
 
 pub(crate) struct Background {
     jobs: Option<Sender<Queued>>,
+    scans: Option<Sender<Queued>>,
     results: Receiver<(JobId, Outcome)>,
     cancel: Mutex<HashMap<JobId, Arc<AtomicBool>>>,
     in_flight: usize,
     save_bytes: Arc<AtomicUsize>,
+    /// Read reservations by job, released when the result is taken.
+    reads: HashMap<JobId, usize>,
+    read_bytes: usize,
     limits: BackgroundLimits,
     next: u64,
     workers: Vec<thread::JoinHandle<()>>,
@@ -147,53 +203,45 @@ impl std::fmt::Debug for Background {
 
 impl Background {
     pub(crate) fn new(limits: BackgroundLimits, waker: Arc<dyn Fn() + Send + Sync>) -> Self {
-        // Capacity covers every job allowed in flight, so `try_send` only
-        // fails when the in-flight check would have refused anyway.
-        let (tx, rx) = bounded::<Queued>(limits.max_in_flight.max(1));
         // Bounded by construction: one result per accepted job, and
         // accepted jobs are capped by `max_in_flight` until taken.
         let (result_tx, results) = unbounded();
         let save_bytes = Arc::new(AtomicUsize::new(0));
         let mut workers = Vec::new();
-        for n in 0..limits.workers.max(1) {
-            let rx: Receiver<Queued> = rx.clone();
-            let result_tx: Sender<(JobId, Outcome)> = result_tx.clone();
-            let waker = Arc::clone(&waker);
-            let save_bytes = Arc::clone(&save_bytes);
-            let spawned = thread::Builder::new()
-                .name(format!("file-work-{n}"))
-                .spawn(move || {
-                    for queued in rx {
-                        let size = match &queued.job {
-                            Job::Save { snapshot, .. } => snapshot.rope.len_bytes(),
-                            _ => 0,
-                        };
-                        let outcome = if queued.cancelled.load(Ordering::SeqCst) {
-                            None
-                        } else {
-                            Some(run(queued.job))
-                        };
-                        save_bytes.fetch_sub(size, Ordering::SeqCst);
-                        // Cancelled jobs still report, so the in-flight
-                        // count drops when the caller takes the result.
-                        let outcome = outcome.unwrap_or(Outcome::Skipped);
-                        if result_tx.send((queued.id, outcome)).is_err() {
-                            return;
-                        }
-                        waker();
+        let mut pool = |name: &str, count: usize| {
+            // Capacity covers every job allowed in flight, so `try_send`
+            // only fails when the in-flight check would have refused anyway.
+            let (tx, rx) = bounded::<Queued>(limits.max_in_flight.max(1));
+            let mut started = 0;
+            for n in 0..count.max(1) {
+                let rx: Receiver<Queued> = rx.clone();
+                let result_tx: Sender<(JobId, Outcome)> = result_tx.clone();
+                let waker = Arc::clone(&waker);
+                let save_bytes = Arc::clone(&save_bytes);
+                let spawned = thread::Builder::new()
+                    .name(format!("{name}-{n}"))
+                    .spawn(move || work(rx, result_tx, save_bytes, waker));
+                match spawned {
+                    Ok(handle) => {
+                        workers.push(handle);
+                        started += 1;
                     }
-                });
-            match spawned {
-                Ok(handle) => workers.push(handle),
-                Err(err) => log::error!("could not start a file worker: {err}"),
+                    Err(err) => log::error!("could not start a {name} worker: {err}"),
+                }
             }
-        }
+            (started > 0).then_some(tx)
+        };
+        let jobs = pool("file-work", limits.workers);
+        let scans = pool("scan", limits.scan_workers);
         Self {
-            jobs: (!workers.is_empty()).then_some(tx),
+            jobs,
+            scans,
             results,
             cancel: Mutex::default(),
             in_flight: 0,
             save_bytes,
+            reads: HashMap::new(),
+            read_bytes: 0,
             limits,
             next: 0,
             workers,
@@ -201,16 +249,27 @@ impl Background {
     }
 
     pub(crate) fn submit(&mut self, job: Job) -> Result<JobId, Busy> {
-        let Some(jobs) = &self.jobs else {
+        let queue = if job.is_scan() {
+            &self.scans
+        } else {
+            &self.jobs
+        };
+        let Some(jobs) = queue else {
             return Err(Busy::Stopped);
         };
         if self.in_flight >= self.limits.max_in_flight {
             return Err(Busy::Queue);
         }
-        let size = match &job {
-            Job::Save { snapshot, .. } => snapshot.rope.len_bytes(),
-            _ => 0,
-        };
+        let reserve = job.read_bytes();
+        // As with saves, a single read larger than the budget is allowed
+        // when nothing else is being read.
+        if reserve > 0
+            && self.read_bytes > 0
+            && self.read_bytes + reserve > self.limits.max_read_bytes
+        {
+            return Err(Busy::ReadBytes);
+        }
+        let size = job.write_bytes();
         if size > 0 {
             let held = self.save_bytes.fetch_add(size, Ordering::SeqCst);
             // A single save larger than the cap is allowed when nothing
@@ -239,6 +298,10 @@ impl Background {
             }
         }
         self.in_flight += 1;
+        if reserve > 0 {
+            self.read_bytes += reserve;
+            self.reads.insert(id, reserve);
+        }
         self.cancel
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -281,10 +344,20 @@ impl Background {
 
     fn forget(&mut self, done: &[(JobId, Outcome)]) {
         self.in_flight = self.in_flight.saturating_sub(done.len());
+        for (id, _) in done {
+            if let Some(reserved) = self.reads.remove(id) {
+                self.read_bytes -= reserved;
+            }
+        }
         let mut cancel = self.cancel.lock().unwrap_or_else(|p| p.into_inner());
         for (id, _) in done {
             cancel.remove(id);
         }
+    }
+
+    /// Bytes held by writes and reserved by reads in flight.
+    pub(crate) fn held_bytes(&self) -> (usize, usize) {
+        (self.save_bytes.load(Ordering::SeqCst), self.read_bytes)
     }
 
     pub(crate) fn in_flight(&self) -> usize {
@@ -296,10 +369,36 @@ impl Drop for Background {
     fn drop(&mut self) {
         // Closing the queue ends the workers after their current job; a
         // save in progress is completed rather than abandoned half-way.
+        // Scans still running are told to stop by their owners' cancel.
         self.jobs = None;
+        self.scans = None;
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
+    }
+}
+
+fn work(
+    rx: Receiver<Queued>,
+    result_tx: Sender<(JobId, Outcome)>,
+    save_bytes: Arc<AtomicUsize>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+) {
+    for queued in rx {
+        let size = queued.job.write_bytes();
+        let outcome = if queued.cancelled.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(run(queued.job))
+        };
+        save_bytes.fetch_sub(size, Ordering::SeqCst);
+        // Cancelled jobs still report, so the in-flight count drops when
+        // the caller takes the result.
+        let outcome = outcome.unwrap_or(Outcome::Skipped);
+        if result_tx.send((queued.id, outcome)).is_err() {
+            return;
+        }
+        waker();
     }
 }
 
@@ -349,7 +448,8 @@ fn run(job: Job) -> Outcome {
                     Ok(report)
                 }),
         ),
-        Job::Delay(duration) => {
+        Job::AgentScan(job) => Outcome::AgentScanned(job.run()),
+        Job::Delay(duration) | Job::DelayScan(duration) => {
             thread::sleep(duration);
             Outcome::Skipped
         }

@@ -193,11 +193,14 @@ fn work(
     check: &SourceCheck,
     cancel: &CancelToken,
 ) -> Result<PredictResult, String> {
-    let metadata = std::fs::metadata(&input.path).map_err(|e| format!("source: {e}"))?;
-    if metadata.len() > input.limits.max_source_bytes as u64 {
-        return Err("the file is too large to analyse".into());
-    }
-    let bytes = std::fs::read(&input.path).map_err(|e| format!("source: {e}"))?;
+    // Bounded, no link followed, regular files only.
+    let bytes = match crate::fsio::read_bounded(&input.path, input.limits.max_source_bytes) {
+        Ok((bytes, _)) => bytes,
+        Err(crate::fsio::ReadError::TooLarge { .. }) => {
+            return Err("the file is too large to analyse".into());
+        }
+        Err(e) => return Err(format!("source: {e}")),
+    };
     {
         let evidence = check.hashes.lock().unwrap_or_else(|p| p.into_inner());
         match evidence.hashes.get(&input.path) {
@@ -207,7 +210,9 @@ fn work(
         }
     }
     if let Some(built) = check.built
-        && metadata.modified().is_ok_and(|m| m > built)
+        && std::fs::metadata(&input.path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m > built)
     {
         return Err("the file changed after the program was built".into());
     }

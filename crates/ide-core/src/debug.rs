@@ -33,7 +33,7 @@ use ide_text::Utf16Position;
 
 /// Files hashed at launch, and the largest one.
 const MAX_HASHED_FILES: usize = 5_000;
-const MAX_HASHED_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_HASHED_LEN: usize = 4 * 1024 * 1024;
 const MAX_HASH_DEPTH: usize = 12;
 /// Folders never hashed (build output, environments, dependencies).
 const SKIPPED_DIRS: &[&str] = &[
@@ -161,8 +161,7 @@ fn record_sources(
                         && path
                             .extension()
                             .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
-                        && entry.metadata().is_ok_and(|m| m.len() <= MAX_HASHED_BYTES)
-                        && let Ok(bytes) = std::fs::read(&path)
+                        && let Ok((bytes, _)) = crate::fsio::read_bounded(&path, MAX_HASHED_LEN)
                     {
                         hashes.insert(path, content_hash(&bytes));
                     }
@@ -238,6 +237,21 @@ impl Ide {
     /// any earlier session.
     pub fn start_debugging(&mut self, plan: LaunchPlan, label: &str) -> Result<u64, String> {
         let authorization = self.authorize(Permission::WorkspaceExecution)?;
+        // The debuggee and adapter run at the plan's folders; a program
+        // inside the workspace must not come from a restricted folder.
+        let check = self
+            .scope_check(Permission::WorkspaceExecution)
+            .ok_or("no workspace is open")?;
+        for scope in [&plan.cwd, &plan.adapter.cwd] {
+            if scope.starts_with(&authorization.root) {
+                check.allows_scope(scope)?;
+            }
+        }
+        if let DebugRequest::Launch { program, .. } = &plan.request
+            && program.starts_with(&authorization.root)
+        {
+            check.allows_path(program)?;
+        }
         let built = match &plan.request {
             DebugRequest::Attach { .. } => {
                 return Err("attaching to a running process is not supported yet".into());
@@ -500,8 +514,8 @@ impl Ide {
         let Some(recorded) = evidence.hashes.get(path) else {
             return SourceMatch::Unknown;
         };
-        let Ok(bytes) = std::fs::read(path) else {
-            return SourceMatch::Changed("the file is gone".into());
+        let Ok((bytes, _)) = crate::fsio::read_bounded(path, MAX_HASHED_LEN) else {
+            return SourceMatch::Changed("the file is gone or can no longer be read".into());
         };
         if content_hash(&bytes) != *recorded {
             return SourceMatch::Changed("the file changed after debugging started".into());

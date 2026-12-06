@@ -768,7 +768,7 @@ impl AxiomApp {
                 chat.can_retry = false;
                 chat.debugger_revision = debugger;
                 chat.debugger_note = debugger.map(|_| {
-                    "Debugger answer: observed values come from the paused program, predictions from Axiom; anything else is the AI's hypothesis.".to_owned()
+                    "Debugger answer: observed values come from the paused program, predictions from Sorite; anything else is the AI's hypothesis.".to_owned()
                 });
             }
             // Sharing turned off, workspace switched, settings changed, a

@@ -63,7 +63,7 @@ Every shortcut can be changed in `settings.toml` (see below). An empty string re
 - Right-click in the explorer for **New File…**, **New Folder…**, **Rename…** and **Delete…**. Renaming keeps open files and their unsaved changes; deleting asks first.
 - **Open Folder** and **Save As** have a **Browse…** button for the system picker.
 - **Find in Files** shows results by file and line; click one to open it there. **Replace All…** opens a review where you choose files and single changes. Accepted changes go into the editors unsaved; **Edit → Undo Last Multi-File Change** reverts them while nothing else was edited.
-- If Axiom quits without saving (a crash, a power cut), unsaved changes are offered back the next time the folder opens. Recovery never overwrites a file; see [recovery](../architecture/lifecycle.md#unsaved-change-recovery).
+- If Sorite quits without saving (a crash, a power cut), unsaved changes are offered back the next time the folder opens. Recovery never overwrites a file; see [recovery](../architecture/lifecycle.md#unsaved-change-recovery).
 
 ## Tasks and terminal
 

@@ -401,10 +401,17 @@ fn attached_files_stay_inside_the_workspace_and_secret_files_are_refused() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(f.other.join("private.rs"), f.root.join("src/link.rs")).unwrap();
-        assert!(refused(f.root.join("src/link.rs")).contains("link that leads outside"));
-        // A link to a secret file is refused by the name it resolves to.
+        assert!(refused(f.root.join("src/link.rs")).contains("link"));
+        // Links are never followed, so a harmless name cannot alias a
+        // secret file (previously refused by the name it resolved to).
         std::os::unix::fs::symlink(f.root.join(".env"), f.root.join("src/config.txt")).unwrap();
-        assert!(refused(f.root.join("src/config.txt")).contains("secrets"));
+        assert!(refused(f.root.join("src/config.txt")).contains("link"));
+        // A linked parent folder is not followed either, even when it
+        // stays inside the workspace.
+        std::os::unix::fs::symlink(f.root.join("src"), f.root.join("alias")).unwrap();
+        assert!(refused(f.root.join("alias/lib.rs")).contains("link"));
+        std::os::unix::fs::symlink(&f.other, f.root.join("out")).unwrap();
+        assert!(refused(f.root.join("out/private.rs")).contains("link"));
     }
 }
 
@@ -439,6 +446,24 @@ fn symbols_windows_and_other_sources_come_from_core_state() {
         .unwrap();
     assert_eq!(around.lines, Some((1, 4)));
     assert_eq!(around.text, "import os\n\nvalue = os.sep\nprint(value)\n");
+
+    // A document too large to parse on the caller's thread shares the
+    // lines around the caret instead of a definition.
+    let body: String = (0..20_000)
+        .map(|i| format!("fn f{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    assert!(body.len() > 256 * 1024);
+    fs::write(f.root.join("src/big.rs"), &body).unwrap();
+    let big = ide.open_file(&f.root.join("src/big.rs")).unwrap();
+    let window = ide
+        .ai_context(&ContextRequest::SymbolAt {
+            document: big.as_u64(),
+            line: 15_000,
+        })
+        .unwrap();
+    assert_eq!(window.lines, Some((14_990, 15_010)));
+    assert!(window.text.starts_with("fn f14989() {"));
+    assert_eq!(window.text.lines().count(), 21);
 
     let window = ide
         .ai_context(&ContextRequest::Document {

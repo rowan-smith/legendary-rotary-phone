@@ -452,6 +452,27 @@ fn main() -> Result<(), String> {
     });
     results.push(summarize("caret_moves_rust_large_2MB", &mut samples));
 
+    // Agent listing and search on the scan pool, start to result
+    // (advisory; no threshold).
+    for (name, tool, args) in [
+        (
+            "agent_list_files_workspace",
+            "axiom__list_files__v1",
+            json!({}),
+        ),
+        (
+            "agent_search_text_no_match",
+            "axiom__search_text__v1",
+            json!({"query": "no_such_text_anywhere"}),
+        ),
+    ] {
+        let mut samples = measure(n, || {
+            agent_scan(&mut ide, tool, args.clone());
+        });
+        results.push(summarize(name, &mut samples));
+    }
+    memory.push(memory_json("after agent listing and search"));
+
     // Language-service activation with the deterministic fake server.
     let mut notes = Vec::new();
     match fake_server() {
@@ -510,6 +531,35 @@ fn main() -> Result<(), String> {
     }
 
     report(&options, results, memory, notes)
+}
+
+/// One agent tool call through the core's tool host, waited for.
+fn agent_scan(ide: &mut Ide, tool: &str, args: Value) {
+    use ide_core::ai::tools::{ToolHost, ToolRegistry, ToolStart};
+    let tools = ToolRegistry::builtin();
+    let (def, input) = tools
+        .parse(&ide_core::ai::ToolCall {
+            id: "perf".into(),
+            name: tool.into(),
+            arguments: args,
+        })
+        .expect("valid call");
+    let mut state = ide_core::ai_tools::AgentTools::new("perf");
+    let mut session = ide_core::ai_tools::ToolSession {
+        ide,
+        tools: &mut state,
+    };
+    match session.start_tool(1, &input, &def.limits, None) {
+        Ok(ToolStart::Pending) => loop {
+            session.ide.wait_for_background(Duration::from_millis(5));
+            if let Some(result) = session.poll_tool(1) {
+                result.expect("scan");
+                return;
+            }
+        },
+        Ok(ToolStart::Done(_)) => {}
+        Err(err) => panic!("{err:?}"),
+    }
 }
 
 fn report(

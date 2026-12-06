@@ -328,6 +328,18 @@ fn root_lookup_uses_file_and_suffix_markers_within_bounds() {
 }
 
 #[test]
+fn root_lookup_resolves_a_bare_relative_name() {
+    // `axiom README.md` passes a name whose parent is the empty path; the
+    // folder to open must be the current directory, not "".
+    let cwd = std::env::current_dir().unwrap();
+    let markers = [RootMarker::File("no-such-marker-file")];
+    assert_eq!(
+        project_root_for(Path::new("README.md"), &markers, 1, 512),
+        cwd
+    );
+}
+
+#[test]
 fn toolchains_are_found_on_absolute_path_entries_only() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");

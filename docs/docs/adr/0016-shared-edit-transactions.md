@@ -51,3 +51,9 @@ flowchart LR
 ## Validation
 
 `crates/ide-core/tests/transactions.rs` covers overlap, stale revision, disk-version and new-file conflicts, path escapes and symbolic links, partial acceptance with rebase, one-step undo, journal refusal after a later edit, and LSP conversion. The desktop review dialog is driven through the real UI in `apps/desktop/src/ui_tests.rs`.
+
+## Amendment (hardening 008): review binding and size limits
+
+- **Apply what was reviewed.** Each `FilePreview` records its `Basis`: the document and revision, or the content fingerprint of a closed file, or "new". The review dialog applies with `Ide::apply_reviewed`, which re-plans and then refuses (changing nothing) any file whose basis differs from the one shown. This closes a gap for closed files without a known version (language-server edits to files that are not open): previously a file rewritten on disk, or opened and edited, during the review was edited at the old offsets. `apply_proposal` without a review stays for callers that never showed one (inline suggestions, replace-all from the find bar), which rely on revisions and expected text.
+- **Bounded proposals.** At most 1 000 files, 50 000 edits and 16 MiB of new text, checked before anything is read; at most 64 MiB of closed files loaded for one plan. Larger proposals are refused whole (`Conflict::TooLarge`). The journal holds ids and revisions only; undo text lives in each document's bounded history.
+- **Still on the UI thread.** Planning reads closed targets synchronously, bounded by the limits above. Moving the read to the file pool, with a final cheap revalidation, is left for review (see the hardening log).

@@ -4,7 +4,7 @@ title: Build, run and test
 
 # Build, run and test
 
-Tasks run the project's own tools (Cargo, `dotnet`, Python) in a [trusted folder](../architecture/security.md). Axiom finds them by reading project files; it never runs project code to discover them.
+Tasks run the project's own tools (Cargo, `dotnet`, Python) in a [trusted folder](../architecture/security.md). Sorite finds them by reading project files; it never runs project code to discover them.
 
 ## Run something
 
@@ -24,11 +24,11 @@ The Tasks panel shows each run with four tabs: **Output**, **Errors**, **Problem
 
 - **Problems** lists compiler errors and warnings. Click one to open the file at the line.
 - **Tests** lists each test as PASS, FAIL or SKIP with its message. Click a failure to open the test.
-- Results come only from what the tool printed. Anything Axiom could not read is listed as unreadable, never guessed.
+- Results come only from what the tool printed. Anything Sorite could not read is listed as unreadable, never guessed.
 
 ## Choose a Python interpreter
 
-Select a Python task in the Tasks panel, then pick an interpreter in **Use:**. Axiom offers `.venv`, `venv` and `env` folders in and above the project, and `python3` on `PATH`. It does not create environments or install packages: make the environment yourself (`python3 -m venv .venv`) and install pytest and debugpy into it.
+Select a Python task in the Tasks panel, then pick an interpreter in **Use:**. Sorite offers `.venv`, `venv` and `env` folders in and above the project, and `python3` on `PATH`. It does not create environments or install packages: make the environment yourself (`python3 -m venv .venv`) and install pytest and debugpy into it.
 
 The .NET SDK follows the project's `global.json`. Rust uses the toolchain `rustup` selects.
 

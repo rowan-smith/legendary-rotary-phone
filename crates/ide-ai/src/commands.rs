@@ -15,7 +15,7 @@ pub enum AiCommand {
     ExplainBuildFailure,
     ExplainTestFailure,
     ExplainDebuggerState,
-    /// Explain Axiom's deterministic prediction for the paused frame.
+    /// Explain Sorite's deterministic prediction for the paused frame.
     ExplainPrediction,
     /// Suggest the cause of the stop and propose a source fix with a
     /// regression test (a normal reviewed edit proposal).
@@ -23,7 +23,7 @@ pub enum AiCommand {
 }
 
 /// What debugger answers must keep apart.
-const DEBUG_RULES: &str = " Keep three things apart and label them: what was observed in the paused program, what Axiom predicted deterministically (labelled as a prediction), and your own hypotheses (label each as a hypothesis). Do not suggest evaluating expressions or controlling the debugger.";
+const DEBUG_RULES: &str = " Keep three things apart and label them: what was observed in the paused program, what Sorite predicted deterministically (labelled as a prediction), and your own hypotheses (label each as a hypothesis). Do not suggest evaluating expressions or controlling the debugger.";
 
 /// Where the user is when a command runs. The host fills it in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -104,7 +104,7 @@ impl AiCommand {
                  or values show and where the cause probably is."
             }
             AiCommand::ExplainPrediction => {
-                "Explain Axiom's prediction for the paused frame: what it expects the next \
+                "Explain Sorite's prediction for the paused frame: what it expects the next \
                  statements to do, from which observed values, and what it assumes."
             }
             AiCommand::DebugFix => {

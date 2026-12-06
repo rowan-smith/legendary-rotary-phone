@@ -496,7 +496,7 @@ impl Session {
         };
         let arguments = json!({
             "clientID": "axiom",
-            "clientName": "Axiom",
+            "clientName": "Sorite",
             "adapterID": spec.adapter_id,
             "locale": "en",
             "linesStartAt1": true,

@@ -178,9 +178,15 @@ fn deleting_a_link_never_touches_its_target() {
     assert_eq!(fs::read_to_string(outside.join("data")).unwrap(), "keep");
 }
 
+/// Snapshot files (instance lock files excluded).
 fn recovery_files(f: &Fixture) -> Vec<PathBuf> {
     fs::read_dir(f.config.join("recovery"))
-        .map(|r| r.filter_map(Result::ok).map(|e| e.path()).collect())
+        .map(|r| {
+            r.filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_none_or(|e| e != "lock"))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -194,7 +200,7 @@ fn unsaved_changes_survive_a_crash_and_recover_without_touching_disk() {
         ide.set_selection(a, Selection::caret(0));
         ide.edit(a, EditCommand::Type("// unsaved\n".into()));
         settle(&mut ide);
-        assert_eq!(recovery_files(&f).len(), 2, "text and metadata");
+        assert_eq!(recovery_files(&f).len(), 1, "one record: metadata and text");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -205,7 +211,7 @@ fn unsaved_changes_survive_a_crash_and_recover_without_touching_disk() {
             }
         }
         // The process "crashes": nothing is cleaned up.
-        std::mem::forget(ide);
+        ide.abandon_for_tests();
     }
     let mut ide = ide(&f);
     let available = ide.recoverable().to_vec();
@@ -236,7 +242,7 @@ fn recovery_after_the_file_changed_opens_a_new_buffer() {
         let a = ide.open_file(&path).unwrap();
         ide.edit(a, EditCommand::Type("mine ".into()));
         settle(&mut ide);
-        std::mem::forget(ide);
+        ide.abandon_for_tests();
     }
     fs::write(&path, "fn a() { changed(); }\n").unwrap();
     let mut ide = ide(&f);
@@ -273,7 +279,7 @@ fn snapshots_go_when_changes_are_saved_undone_or_discarded() {
     let untitled = ide.new_untitled();
     ide.edit(untitled, EditCommand::Type("draft".into()));
     settle(&mut ide);
-    std::mem::forget(ide);
+    ide.abandon_for_tests();
     let restarted = ide_with(&f, limits());
     assert!(restarted.recoverable().iter().any(|b| b.untitled));
 }
@@ -290,8 +296,8 @@ fn the_store_is_bounded() {
             ide.edit(id, EditCommand::Type("y".into()));
         }
         settle(&mut ide);
-        assert_eq!(recovery_files(&f).len(), 6);
-        std::mem::forget(ide);
+        assert_eq!(recovery_files(&f).len(), 3);
+        ide.abandon_for_tests();
     }
     let ide = ide_with(
         &f,
@@ -301,7 +307,7 @@ fn the_store_is_bounded() {
         },
     );
     assert_eq!(ide.recoverable().len(), 1);
-    assert_eq!(recovery_files(&f).len(), 2);
+    assert_eq!(recovery_files(&f).len(), 1);
     drop(ide);
     let ide = ide_with(
         &f,
@@ -323,4 +329,182 @@ fn the_store_is_bounded() {
     );
     assert!(ide.recoverable().is_empty());
     assert!(recovery_files(&f).is_empty());
+}
+
+fn notices(ide: &mut Ide) -> Vec<String> {
+    ide.take_notices()
+        .into_iter()
+        .map(|n| format!("{n:?}"))
+        .collect()
+}
+
+#[test]
+fn a_discard_after_a_write_never_leaves_the_snapshot_behind() {
+    // Writes and removals of one record are serialised: the removal waits
+    // for the write in flight, so a slow worker cannot resurrect it.
+    let f = fixture();
+    let mut options = IdeOptions::new(ConfigPaths::at(&f.config));
+    options.recovery = limits();
+    options.background.workers = 4;
+    let mut ide = Ide::new(options);
+    ide.open_workspace(&f.root).unwrap();
+    for round in 0..20 {
+        let a = ide.open_file(&f.root.join("src/a.rs")).unwrap();
+        ide.edit(a, EditCommand::Type(format!("{round}")));
+        ide.poll(Instant::now()); // write submitted
+        ide.close_document(a, true).unwrap(); // removal requested at once
+        settle(&mut ide);
+        assert!(recovery_files(&f).is_empty(), "round {round}");
+    }
+}
+
+#[test]
+fn two_instances_keep_their_own_snapshots_of_the_same_file() {
+    let f = fixture();
+    let path = f.root.join("src/a.rs");
+    let mut first = ide(&f);
+    let mut second = ide(&f);
+    let a1 = first.open_file(&path).unwrap();
+    let a2 = second.open_file(&path).unwrap();
+    first.edit(a1, EditCommand::Type("first ".into()));
+    second.edit(a2, EditCommand::Type("second ".into()));
+    settle(&mut first);
+    settle(&mut second);
+    assert_eq!(recovery_files(&f).len(), 2, "one record per instance");
+    // A running instance's snapshot is not offered elsewhere.
+    let third = ide(&f);
+    assert!(third.recoverable().is_empty());
+    drop(third);
+    // Discarding in one instance leaves the other's copy alone.
+    second.close_document(a2, true).unwrap();
+    settle(&mut second);
+    assert_eq!(recovery_files(&f).len(), 1);
+    // Once the first instance is gone its copy is offered.
+    first.abandon_for_tests();
+    let mut restarted = ide(&f);
+    let key = restarted.recoverable()[0].key.clone();
+    let id = restarted.recover(&key).unwrap();
+    assert_eq!(
+        restarted.document(id).unwrap().text.text(),
+        "first fn a() {}\n"
+    );
+}
+
+#[test]
+fn a_failed_snapshot_is_reported_and_retried() {
+    let f = fixture();
+    let mut ide = ide(&f);
+    let store = f.config.join("recovery");
+    fs::remove_dir_all(&store).unwrap();
+    fs::write(&store, "not a folder").unwrap();
+    let a = ide.open_file(&f.root.join("src/a.rs")).unwrap();
+    ide.edit(a, EditCommand::Type("x".into()));
+    let mut reported: Vec<String> = settle(&mut ide).iter().map(|e| format!("{e:?}")).collect();
+    reported.extend(notices(&mut ide));
+    assert!(
+        reported.iter().any(|n| n.contains("could not back up")),
+        "{reported:?}"
+    );
+    fs::remove_file(&store).unwrap();
+    settle(&mut ide);
+    assert_eq!(recovery_files(&f).len(), 1, "retried");
+}
+
+#[test]
+fn damaged_and_legacy_snapshots_are_handled() {
+    let f = fixture();
+    let path = f.root.join("src/a.rs");
+    {
+        let mut ide = ide(&f);
+        let a = ide.open_file(&path).unwrap();
+        ide.edit(a, EditCommand::Type("mine ".into()));
+        settle(&mut ide);
+        ide.abandon_for_tests();
+    }
+    // Corrupt the text after the header: offered, but refused on recovery.
+    let record = recovery_files(&f).pop().unwrap();
+    let mut bytes = fs::read(&record).unwrap();
+    let last = bytes.len() - 2;
+    bytes[last] ^= 0x20;
+    fs::write(&record, bytes).unwrap();
+    let mut damaged = ide(&f);
+    let key = damaged.recoverable()[0].key.clone();
+    let err = damaged.recover(&key).unwrap_err();
+    assert!(err.contains("damaged"), "{err}");
+    damaged.discard_recovery(&key);
+    drop(damaged);
+
+    // A snapshot from the previous format is still recovered.
+    let store = f.config.join("recovery");
+    fs::write(store.join("legacy.txt"), "legacy text").unwrap();
+    fs::write(
+        store.join("legacy.toml"),
+        format!(
+            "version = 1\nworkspace = {:?}\npath = {:?}\nuntitled = false\nsaved_at = 1\n",
+            f.root.to_str().unwrap(),
+            path.to_str().unwrap()
+        )
+        .replace("saved_at = 1", &format!("saved_at = {}", now_secs())),
+    )
+    .unwrap();
+    let mut ide = ide(&f);
+    assert_eq!(ide.recoverable().len(), 1);
+    let id = ide.recover("legacy").unwrap();
+    assert_eq!(ide.document(id).unwrap().text.text(), "legacy text");
+    assert!(!store.join("legacy.toml").exists() && !store.join("legacy.txt").exists());
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn the_store_stops_growing_at_its_byte_limit_and_says_so() {
+    let f = fixture();
+    let mut ide = ide_with(
+        &f,
+        RecoveryLimits {
+            max_total_bytes: 16,
+            ..limits()
+        },
+    );
+    let a = ide.open_file(&f.root.join("src/a.rs")).unwrap();
+    ide.edit(a, EditCommand::Type("a much longer line of text".into()));
+    let mut reported: Vec<String> = settle(&mut ide).iter().map(|e| format!("{e:?}")).collect();
+    reported.extend(notices(&mut ide));
+    assert!(recovery_files(&f).is_empty());
+    assert!(
+        reported.iter().any(|n| n.contains("store is full")),
+        "{reported:?}"
+    );
+}
+
+#[test]
+fn moving_or_deleting_a_file_waits_for_its_save() {
+    let f = fixture();
+    let mut ide = ide(&f);
+    let path = f.root.join("src/a.rs");
+    let a = ide.open_file(&path).unwrap();
+    ide.edit(a, EditCommand::Type("x".into()));
+    ide.save_async(a).unwrap();
+    assert!(matches!(
+        ide.save(a),
+        Err(ide_core::documents::SaveError::InProgress { .. })
+    ));
+    assert!(matches!(
+        ide.rename_path(&path, "b.rs"),
+        Err(FileOpError::Saving(_))
+    ));
+    assert!(matches!(
+        ide.delete_path(&f.root.join("src"), true),
+        Err(FileOpError::Saving(_))
+    ));
+    settle(&mut ide);
+    assert!(!ide.document(a).unwrap().is_dirty());
+    ide.rename_path(&path, "b.rs").unwrap();
+    settle(&mut ide);
+    assert!(!path.exists() && f.root.join("src/b.rs").exists());
 }

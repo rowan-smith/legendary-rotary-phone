@@ -329,7 +329,7 @@ pub fn tasks_panel(ui: &mut egui::Ui, ide: &Ide, panel: &mut TasksPanel) -> Vec<
                 .id_salt("task-problems")
                 .show(ui, |ui| {
                     if view.problems.is_empty() {
-                        ui.weak("The tool reported no problems Axiom could read.");
+                        ui.weak("The tool reported no problems Sorite could read.");
                     }
                     for (i, p) in view.problems.iter().enumerate() {
                         let d = &p.diagnostic;

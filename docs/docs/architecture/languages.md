@@ -53,7 +53,7 @@ When a file is opened from the command line, the folder to open is the nearest a
 
 ## Rust
 
-Rust is the first complete slice. You install the tools; Axiom finds them on `PATH` and never downloads anything.
+Rust is the first complete slice. You install the tools; Sorite finds them on `PATH` and never downloads anything.
 
 | Feature | How | Needs |
 |---|---|---|
@@ -92,7 +92,7 @@ MSBuild is never evaluated. A property set under a `Condition`, built from anoth
 
 ## Python
 
-Python 3 projects with `pyproject.toml`, `setup.py` or `setup.cfg`. Nothing runs when a folder opens: Axiom does not run the interpreter, create environments or install packages.
+Python 3 projects with `pyproject.toml`, `setup.py` or `setup.cfg`. Nothing runs when a folder opens: Sorite does not run the interpreter, create environments or install packages.
 
 | Feature | How | Needs |
 |---|---|---|

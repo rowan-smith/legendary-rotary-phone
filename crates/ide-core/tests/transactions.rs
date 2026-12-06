@@ -8,7 +8,8 @@ use ide_core::config::ConfigPaths;
 use ide_core::languages::lsp::lsp_types;
 use ide_core::text::{EditCommand, Selection};
 use ide_core::transaction::{
-    ChangeTarget, Conflict, EditProposal, FileChange, ProposalSource, TextChange,
+    Basis, ChangeRange, ChangeTarget, Conflict, EditProposal, FileChange, ProposalSource,
+    TextChange,
 };
 use ide_core::{Ide, IdeOptions};
 
@@ -539,4 +540,162 @@ fn language_server_edits_use_the_same_engine() {
         ide.proposal_from_lsp("rust-analyzer", "Delete", &delete)
             .is_err()
     );
+}
+
+fn closed_edit(f: &Fixture, file: &str) -> FileChange {
+    FileChange {
+        target: ChangeTarget::File {
+            path: f.root.join(file),
+            version: None,
+        },
+        edits: vec![TextChange::chars(9..12, "new")],
+    }
+}
+
+/// A closed file previewed from disk, then changed on disk (or opened and
+/// edited) before Apply: the reviewed apply refuses and changes nothing,
+/// while a review that still matches applies exactly what it showed.
+#[test]
+fn a_target_changed_after_review_is_refused() {
+    let f = fixture();
+    let mut ide = ide(&f);
+    let p = proposal(vec![
+        closed_edit(&f, "src/a.rs"),
+        closed_edit(&f, "src/b.rs"),
+    ]);
+    let reviewed = ide.preview_proposal(&p).unwrap();
+    assert!(matches!(reviewed[0].basis, Basis::Disk(_)));
+    assert_eq!(reviewed[0].edits[0].after, "fn a() { new(); }");
+
+    // Another program rewrites a.rs while the review is open: the same
+    // offsets now point at different text.
+    fs::write(f.root.join("src/a.rs"), "// header\nfn a() { old(); }\n").unwrap();
+    let conflicts = ide.apply_reviewed(&p, &all, &reviewed).unwrap_err();
+    assert!(
+        conflicts.iter().all(|c| matches!(c, Conflict::Stale(_))) && conflicts.len() == 1,
+        "{conflicts:?}"
+    );
+    assert_eq!(ide.documents().count(), 0, "nothing was opened or changed");
+
+    // Opened and edited during the review: refused too.
+    let reviewed = ide.preview_proposal(&p).unwrap();
+    let b = ide.open_file(&f.root.join("src/b.rs")).unwrap();
+    ide.edit(b, EditCommand::Type("// typed\n".into()));
+    assert!(ide.apply_reviewed(&p, &all, &reviewed).is_err());
+    assert_eq!(
+        text(&ide, &f.root.join("src/b.rs")).unwrap(),
+        "// typed\nfn b() { old(); }\n"
+    );
+
+    // A fresh review applies what it shows, partially accepted.
+    let reviewed = ide.preview_proposal(&p).unwrap();
+    assert!(matches!(reviewed[1].basis, Basis::Document(..)));
+    let only_a = |change: usize, _: usize| change == 0;
+    ide.apply_reviewed(&p, &only_a, &reviewed).unwrap();
+    assert_eq!(
+        text(&ide, &f.root.join("src/a.rs")).unwrap(),
+        "// headernew a() { old(); }\n",
+        "the offsets the new preview showed"
+    );
+    assert_eq!(
+        text(&ide, &f.root.join("src/b.rs")).unwrap(),
+        "// typed\nfn b() { old(); }\n"
+    );
+}
+
+#[test]
+fn oversize_proposals_are_refused_before_anything_changes() {
+    let f = fixture();
+    let mut ide = ide(&f);
+    let a = ide.open_file(&f.root.join("src/a.rs")).unwrap();
+    let rev = ide.document(a).unwrap().revision();
+    let many = proposal(vec![FileChange {
+        target: ChangeTarget::Document {
+            id: a,
+            revision: rev,
+        },
+        edits: (0..ide_core::transaction::MAX_PROPOSAL_EDITS + 1)
+            .map(|_| TextChange::chars(0..0, "x"))
+            .collect(),
+    }]);
+    let huge = proposal(vec![FileChange {
+        target: ChangeTarget::Document {
+            id: a,
+            revision: rev,
+        },
+        edits: vec![TextChange::chars(
+            0..0,
+            "x".repeat(ide_core::transaction::MAX_PROPOSAL_TEXT_BYTES + 1),
+        )],
+    }]);
+    for p in [many, huge] {
+        let conflicts = ide.apply_proposal(&p, &all).unwrap_err();
+        assert!(
+            matches!(conflicts[..], [Conflict::TooLarge(_)]),
+            "{conflicts:?}"
+        );
+        assert!(ide.preview_proposal(&p).is_err());
+    }
+    assert_eq!(ide.document(a).unwrap().revision(), rev);
+}
+
+/// An alias of an open file (a link to it) and a position inside a UTF-16
+/// surrogate pair are refused; the whole proposal then changes nothing.
+#[test]
+fn aliases_and_split_surrogates_reject_the_whole_proposal() {
+    let f = fixture();
+    fs::write(f.root.join("src/emoji.rs"), "let s = \"😀\";\n").unwrap();
+    let mut ide = ide(&f);
+    let emoji = ide.open_file(&f.root.join("src/emoji.rs")).unwrap();
+    let rev = ide.document(emoji).unwrap().revision();
+    let split = FileChange {
+        target: ChangeTarget::Document {
+            id: emoji,
+            revision: rev,
+        },
+        // Column 10 is between the two UTF-16 units of the emoji.
+        edits: vec![TextChange {
+            range: ChangeRange::Utf16(
+                ide_core::text::Utf16Position {
+                    line: 0,
+                    character: 10,
+                },
+                ide_core::text::Utf16Position {
+                    line: 0,
+                    character: 10,
+                },
+            ),
+            new_text: "x".into(),
+            expected: None,
+        }],
+    };
+    let conflicts = ide
+        .apply_proposal(&proposal(vec![closed_edit(&f, "src/a.rs"), split]), &all)
+        .unwrap_err();
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| matches!(c, Conflict::InvalidRange { .. })),
+        "{conflicts:?}"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.root.join("src/a.rs"), f.root.join("src/alias.rs")).unwrap();
+        let a = ide.open_file(&f.root.join("src/a.rs")).unwrap();
+        let rev_a = ide.document(a).unwrap().revision();
+        let p = proposal(vec![
+            FileChange {
+                target: ChangeTarget::Document {
+                    id: a,
+                    revision: rev_a,
+                },
+                edits: vec![TextChange::chars(0..2, "FN")],
+            },
+            closed_edit(&f, "src/alias.rs"),
+        ]);
+        assert!(ide.apply_proposal(&p, &all).is_err());
+        assert_eq!(ide.document(a).unwrap().revision(), rev_a);
+    }
+    assert_eq!(ide.document(emoji).unwrap().revision(), rev);
+    assert!(text(&ide, &f.root.join("src/a.rs")).is_none_or(|t| t == "fn a() { old(); }\n"));
 }

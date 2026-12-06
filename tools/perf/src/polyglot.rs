@@ -497,7 +497,7 @@ pub fn run(
     memory.push(memory_json("mixed + AI after requests (idle)"));
     ide.shutdown();
     notes.push(
-        "AI numbers use a loopback server that answers at once: they are Axiom's own overhead, without network or inference time".into(),
+        "AI numbers use a loopback server that answers at once: they are Sorite's own overhead, without network or inference time".into(),
     );
 
     // ---- Debugger: step and prediction latency with real adapters -------

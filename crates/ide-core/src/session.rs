@@ -294,11 +294,21 @@ enum PendingJob {
         epoch: u64,
         op: fileops::FileOp,
     },
-    Recovery,
+    Recovery {
+        key: String,
+        /// A write of this document at this revision (`None`: a removal).
+        write: Option<(DocumentId, ide_text::Revision)>,
+    },
     Search {
         epoch: u64,
         /// Text searches: which one (older ones are dropped).
         generation: Option<u64>,
+    },
+    /// An agent tool's listing or search, for this call, started under
+    /// this permission epoch.
+    AgentScan {
+        call: u64,
+        epoch: u64,
     },
 }
 
@@ -312,8 +322,9 @@ impl PendingJob {
             | PendingJob::List { .. }
             | PendingJob::Discover { .. }
             | PendingJob::FileOp { .. }
-            | PendingJob::Recovery
-            | PendingJob::Search { .. } => None,
+            | PendingJob::Recovery { .. }
+            | PendingJob::Search { .. }
+            | PendingJob::AgentScan { .. } => None,
         }
     }
 }
@@ -391,6 +402,16 @@ pub struct Ide {
     recovery: recovery::RecoveryState,
     search: search::SearchStateHolder,
     keymap: crate::keybindings::Keymap,
+    /// Agent listings and searches on the scan pool, by tool call.
+    agent_scans: AgentScans,
+}
+
+/// Agent tool scans: running ones (to cancel) and finished results not
+/// yet taken by the tool host.
+#[derive(Debug, Default)]
+struct AgentScans {
+    running: HashMap<u64, (JobId, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    done: HashMap<u64, Result<ide_ai::tools::ToolOutput, ide_ai::tools::ToolError>>,
 }
 
 impl std::fmt::Debug for Ide {
@@ -529,6 +550,7 @@ impl Ide {
             recovery,
             search: search::SearchStateHolder::default(),
             keymap: crate::keybindings::Keymap::default(),
+            agent_scans: AgentScans::default(),
         };
         ide.rebuild_contributions();
         ide
@@ -743,6 +765,8 @@ impl Ide {
         if self.has_unsaved_documents() {
             return Err(OpenWorkspaceError::UnsavedDocuments);
         }
+        // Decisions another running instance saved since this one started.
+        self.trust.refresh();
         let trust = &self.trust;
         let workspace = Workspace::open(
             path,
@@ -772,6 +796,7 @@ impl Ide {
         );
         self.workspace = Some(workspace);
         self.cancel_search();
+        self.cancel_agent_scans();
         self.invalidate_file_list();
         self.scan_recovery();
         Ok(())
@@ -810,6 +835,30 @@ impl Ide {
             epoch: self.permission_epoch,
             root: workspace.root().to_path_buf(),
         })
+    }
+
+    /// Authorise `permission` for work whose actual scope is `scope` (a
+    /// service root, task working folder, program or debug folder inside
+    /// the open workspace). Besides the workspace root, the nearest
+    /// decision for `scope` must allow it and no folder below `scope` may
+    /// be explicitly denied (see [`crate::trust::ScopeCheck`]).
+    pub fn authorize_scope(
+        &self,
+        permission: Permission,
+        scope: &Path,
+    ) -> Result<Authorization, String> {
+        let authorization = self.authorize(permission)?;
+        self.trust
+            .scope_check(&authorization.root, permission)
+            .allows_scope(scope)?;
+        Ok(authorization)
+    }
+
+    /// Decisions for `permission` around the open workspace, for checks
+    /// off the UI thread and per path.
+    pub(crate) fn scope_check(&self, permission: Permission) -> Option<crate::trust::ScopeCheck> {
+        let workspace = self.workspace.as_ref()?;
+        Some(self.trust.scope_check(workspace.root(), permission))
     }
 
     /// Whether an earlier authorisation still holds.
@@ -855,6 +904,9 @@ impl Ide {
         // Any change (even a failed revoke, which still applies) invalidates
         // earlier authorisations.
         self.permission_epoch += 1;
+        // Scans started under the old decision stop now rather than at
+        // their deadline; their results would be refused anyway.
+        self.cancel_agent_scans();
         let persisted = result.map_err(|err| {
             if granted {
                 format!("{err}; {} was not granted", permission.label())
@@ -1250,6 +1302,11 @@ impl Ide {
         let Some(doc) = self.documents.get(&id) else {
             return Ok(());
         };
+        if self.is_saving(id) {
+            return Err(SaveError::InProgress {
+                path: doc.path.clone(),
+            });
+        }
         if doc.untitled {
             return Err(SaveError::Unsafe {
                 path: doc.path.clone(),
@@ -1390,6 +1447,11 @@ impl Ide {
         let Some(doc) = self.documents.get(&id) else {
             return Ok(());
         };
+        if self.is_saving(id) {
+            return Err(SaveError::InProgress {
+                path: doc.path.clone(),
+            });
+        }
         let unsafe_err = |reason: String| SaveError::Unsafe {
             path: target.to_path_buf(),
             reason,
@@ -1937,6 +1999,14 @@ impl Ide {
         {
             return;
         }
+        // The document's own folder must not be restricted either.
+        if let Some(parent) = doc.path.parent()
+            && self
+                .scope_check(Permission::WorkspaceExecution)
+                .is_none_or(|c| c.allows_path(parent).is_err())
+        {
+            return;
+        }
         let Some(server) = self
             .languages
             .get(&doc.language)
@@ -1964,12 +2034,21 @@ impl Ide {
             }
         };
         let server = self.server_config_for(&server, &language, &root);
-        let Some(doc) = self.documents.get(&id) else {
-            return;
-        };
         let key = ServiceKey {
             root,
             server_id: server.id.clone(),
+        };
+        // The server runs at its root and can reach everything below it.
+        if let Err(reason) = self.authorize_scope(Permission::WorkspaceExecution, &key.root) {
+            if self.reported_failures.insert(key) {
+                self.notices.push(Notice::Warning(format!(
+                    "{reason}. Language features are off there; syntax highlighting still works."
+                )));
+            }
+            return;
+        }
+        let Some(doc) = self.documents.get(&id) else {
+            return;
         };
         let version = doc.lsp_version();
         let language_id = doc.language.to_string();
@@ -2136,6 +2215,34 @@ impl Ide {
                 continue; // cancelled
             };
             match (pending, outcome) {
+                (PendingJob::Recovery { key, write }, Outcome::Skipped) => {
+                    self.finish_recovery_job(key, write, Err("cancelled".into()));
+                }
+                (PendingJob::AgentScan { call, epoch }, outcome) => {
+                    // Only the call's own job; a cancelled call is gone.
+                    if self
+                        .agent_scans
+                        .running
+                        .get(&call)
+                        .is_none_or(|(id, _)| *id != job)
+                    {
+                        continue;
+                    }
+                    self.agent_scans.running.remove(&call);
+                    let result = match outcome {
+                        _ if epoch != self.permission_epoch => Err(ide_ai::tools::ToolError::new(
+                            ide_ai::tools::ToolErrorKind::Stale,
+                            "the workspace or its permissions changed during the scan",
+                        )),
+                        Outcome::AgentScanned(result) => result,
+                        _ => Err(ide_ai::tools::ToolError::new(
+                            ide_ai::tools::ToolErrorKind::Stale,
+                            "cancelled",
+                        )),
+                    };
+                    self.agent_scans.done.insert(call, result);
+                    events.push(IdeEvent::Changed);
+                }
                 (_, Outcome::Skipped) => {}
                 (PendingJob::Discover { epoch, providers }, Outcome::Discovered(result)) => {
                     if epoch != self.workspace_epoch || providers != self.providers_generation {
@@ -2247,11 +2354,10 @@ impl Ide {
                 (PendingJob::Search { epoch, generation }, Outcome::Searched(output)) => {
                     self.finish_search(epoch, generation, output, events);
                 }
-                (PendingJob::Recovery, Outcome::FileOpDone(result)) => {
-                    if let Err(message) = result {
-                        log::warn!("recovery snapshot: {message}");
-                    }
+                (PendingJob::Recovery { key, write }, Outcome::FileOpDone(result)) => {
+                    self.finish_recovery_job(key, write, result);
                 }
+
                 (pending, _) => log::error!("mismatched background result for {pending:?}"),
             }
         }
@@ -2472,6 +2578,85 @@ impl Ide {
     #[doc(hidden)]
     pub fn occupy_background_for_test(&mut self, duration: Duration) {
         let _ = self.background.submit(Job::Delay(duration));
+    }
+
+    /// Test hook: keep the scan worker busy for `duration`, standing in
+    /// for a slow search.
+    #[doc(hidden)]
+    pub fn occupy_scans_for_test(&mut self, duration: Duration) {
+        let _ = self.background.submit(Job::DelayScan(duration));
+    }
+
+    /// Start an agent listing or search on the scan pool for `call`.
+    pub(crate) fn start_agent_scan(
+        &mut self,
+        call: u64,
+        job: crate::ai_tools::ScanJob,
+    ) -> Result<(), Busy> {
+        self.cancel_agent_scan(call);
+        let flag = job.cancel_flag();
+        let id = self.background.submit(Job::AgentScan(job))?;
+        self.jobs.insert(
+            id,
+            PendingJob::AgentScan {
+                call,
+                epoch: self.permission_epoch,
+            },
+        );
+        self.agent_scans.running.insert(call, (id, flag));
+        Ok(())
+    }
+
+    /// The finished scan for `call`, once.
+    pub(crate) fn take_agent_scan(
+        &mut self,
+        call: u64,
+    ) -> Option<Result<ide_ai::tools::ToolOutput, ide_ai::tools::ToolError>> {
+        self.agent_scans.done.remove(&call)
+    }
+
+    /// Stop a scan: skipped if not started, told to stop if running. Its
+    /// result is dropped.
+    pub(crate) fn cancel_agent_scan(&mut self, call: u64) {
+        self.agent_scans.done.remove(&call);
+        if let Some((id, flag)) = self.agent_scans.running.remove(&call) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.background.cancel(id);
+        }
+    }
+
+    /// Stop every running scan after a workspace or permission change.
+    /// Each call gets a stale error (a host still polling learns why), and
+    /// finished results not yet taken are replaced by it too.
+    fn cancel_agent_scans(&mut self) {
+        let calls: Vec<u64> = self
+            .agent_scans
+            .running
+            .keys()
+            .chain(self.agent_scans.done.keys())
+            .copied()
+            .collect();
+        for call in calls {
+            self.cancel_agent_scan(call);
+            self.agent_scans.done.insert(
+                call,
+                Err(ide_ai::tools::ToolError::new(
+                    ide_ai::tools::ToolErrorKind::Stale,
+                    "the workspace or its permissions changed during the scan",
+                )),
+            );
+        }
+    }
+
+    /// Agent scans started and not yet finished.
+    pub fn agent_scans_running(&self) -> usize {
+        self.agent_scans.running.len()
+    }
+
+    /// Bytes held by background writes (saves, recovery) and reserved by
+    /// background reads whose results were not yet applied.
+    pub fn background_bytes(&self) -> (usize, usize) {
+        self.background.held_bytes()
     }
 
     /// Background file jobs not yet finished and applied.

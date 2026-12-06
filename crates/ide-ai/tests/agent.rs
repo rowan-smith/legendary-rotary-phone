@@ -541,6 +541,33 @@ fn injected_text_unknown_tools_and_malicious_arguments_gain_nothing() {
 }
 
 #[test]
+fn tool_output_is_redacted_before_the_model_sees_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let model = Model::default();
+    let mut service = service(&model, tools(), None);
+    let mut host = Host::new();
+    // Synthetic secrets, as a file read or a debugger value might carry them.
+    host.file_text = "let api_key = \"SYNTHETIC-tool-secret-1\";\n\
+                      -----BEGIN PRIVATE KEY-----\nSYNTHETICPEM\n-----END PRIVATE KEY-----\n\
+                      fn add() {}\n"
+        .into();
+    let mut run = start(&model, &mut service, &mut host, AgentLimits::default());
+    model.call("axiom__read_range__v1", read("src/lib.rs"));
+    model.text("Done.");
+    approve(&mut run, &mut service, &mut host);
+
+    let (content, is_error) = last_results(&model.requests()[2])[0].clone();
+    assert!(!is_error);
+    assert!(!content.contains("SYNTHETIC"), "{content}");
+    assert!(content.contains("[REDACTED") && content.contains("fn add() {}"));
+    assert!(
+        run.audit().iter().any(|a| a.outcome.contains("2 redacted")),
+        "{:?}",
+        run.audit()
+    );
+}
+
+#[test]
 fn starting_needs_a_tool_capable_model_and_consent_to_unknown_cost() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let model = Model::default();

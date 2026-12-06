@@ -498,7 +498,7 @@ fn language_acceptance(lang: &'static Lang) {
     let library = f.root.join(lang.library);
 
     if lang.name == "python" {
-        // The environment is made here, explicitly, never by Axiom; it sees
+        // The environment is made here, explicitly, never by Sorite; it sees
         // the system's pytest and debugpy.
         let venv = f.root.join("python/.venv");
         let status = Command::new("python3")
@@ -1004,7 +1004,7 @@ fn language_acceptance(lang: &'static Lang) {
         sent.contains("Observed (reported by the debug adapter"),
         "{sent}"
     );
-    assert!(sent.contains("Predicted (computed by Axiom"), "{sent}");
+    assert!(sent.contains("Predicted (computed by Sorite"), "{sent}");
     // The observed local, as `name[: type] = value`.
     assert!(
         sent.split("\\n")
@@ -1198,7 +1198,7 @@ fn running(app: &AxiomApp, server: &str) -> bool {
 /// The workspace as a whole: lazy per-language activation, routing to the
 /// right project, crash and disable isolation, idle shutdown and
 /// reactivation, cross-language search and agent work, an AI outage, and
-/// trust revocation stopping everything Axiom started.
+/// trust revocation stopping everything Sorite started.
 #[test]
 #[ignore = "requires rust-analyzer, Pyright, csharp-ls, cargo, python3 with debugpy"]
 fn the_mixed_workspace_through_the_desktop_app() {
@@ -1563,7 +1563,7 @@ fn the_mixed_workspace_through_the_desktop_app() {
     assert!(h.state().ide.document(doc).unwrap().is_dirty());
     assert!(running(h.state(), "pyright"));
 
-    // ---- Revoking trust stops everything Axiom started ------------------
+    // ---- Revoking trust stops everything Sorite started ------------------
     let pids = h.state().ide.service_pids();
     assert!(pids.len() >= 3, "{pids:?}");
     open(&mut h, &f.root.join(PYTHON.main));

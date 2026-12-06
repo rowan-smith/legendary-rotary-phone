@@ -8,7 +8,7 @@ Each milestone is a set of [backlog](./backlog.md) tickets; none is a single lar
 
 :::info[Phase 2 status]
 
-Phase 2 (Rust, C# and Python with tasks, debugging, predictions and AI) is implemented on the development branch and verified on Linux; see the [Phase 2 validation](./phase-2-validation.md) record for what is verified, partial or open. Much of M2–M4 below is covered by it; the remaining items are in the backlog.
+Phase 2 (Rust, C# and Python with tasks, debugging, predictions and AI) is implemented on the development branch and verified on Linux; see the [Phase 2 validation](./phase-2-validation.md) record for what is verified, partial or open. Much of M2–M4 below is covered by it; the remaining items are in the backlog. A [hardening pass](./phase-2-hardening.md) then fixed what a source review and the first macOS and Windows real-tool runs found.
 
 :::
 

@@ -462,7 +462,7 @@ impl LanguageProvider for PythonToolchain {
                 return Ok(ToolchainStatus::Missing {
                     name: "python".into(),
                     guidance: format!(
-                        "The selected interpreter {} no longer exists. Select another one; Axiom never creates environments or installs packages.",
+                        "The selected interpreter {} no longer exists. Select another one; Sorite never creates environments or installs packages.",
                         selected.display()
                     ),
                 });
@@ -503,7 +503,7 @@ impl LanguageProvider for PythonToolchain {
             None => ToolchainStatus::Missing {
                 name: "python".into(),
                 guidance: format!(
-                    "Python 3 was not found on PATH. Install it (https://www.python.org/downloads/) or select an interpreter.{hint} Axiom never creates environments or installs packages."
+                    "Python 3 was not found on PATH. Install it (https://www.python.org/downloads/) or select an interpreter.{hint} Sorite never creates environments or installs packages."
                 ),
             },
         })
@@ -856,7 +856,7 @@ impl OutputParser for PythonParser {
                 column: None,
                 severity: TaskSeverity::Error,
                 message: format!(
-                    "{module} is not installed for the selected interpreter. Install it yourself (for example `python -m pip install {module}` in your environment) or use the unittest task; Axiom never installs packages."
+                    "{module} is not installed for the selected interpreter. Install it yourself (for example `python -m pip install {module}` in your environment) or use the unittest task; Sorite never installs packages."
                 ),
             }));
         }
@@ -1016,7 +1016,7 @@ impl LanguageProvider for PythonDebug {
             && venv_has(&venv, "debugpy") == Some(false)
         {
             return Err(ProviderError::Failed(
-                "debugpy is not installed in the selected environment. Install it yourself (`python -m pip install debugpy`); Axiom never installs packages.".into(),
+                "debugpy is not installed in the selected environment. Install it yourself (`python -m pip install debugpy`); Sorite never installs packages.".into(),
             ));
         }
         let cwd = program.parent().map(Path::to_path_buf).unwrap_or_default();

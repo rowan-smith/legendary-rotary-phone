@@ -1,6 +1,6 @@
 # Polyglot acceptance workspace
 
-A small workspace used by Axiom's acceptance tests (task 020). Tests copy it
+A small workspace used by Sorite's acceptance tests (task 020). Tests copy it
 to a temporary folder before opening it, so nothing here is modified.
 
 - `rust/`: Cargo workspace with library `calc` (unit and integration tests)

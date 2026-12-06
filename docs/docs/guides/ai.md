@@ -4,7 +4,7 @@ title: Use AI
 
 # Use AI
 
-AI in Axiom is optional and off until you configure a provider. Every request is shown to you in full before it is sent, and nothing changes in your files without your review.
+AI in Sorite is optional and off until you configure a provider. Every request is shown to you in full before it is sent, and nothing changes in your files without your review.
 
 ## Set up a provider
 
@@ -43,5 +43,6 @@ The agent works towards an objective you type, in steps you can see:
 ## Permissions and turning it off
 
 - Sharing a folder's content is a [workspace permission](../architecture/ai.md#permissions-and-grants); sharing the debugger's state is a separate one.
+- Keep paths out of every AI request with `exclude = ["private", "*.sqlite"]` under `[ai]`; see [AI exclusions](../architecture/ai.md#ai-exclusions). `.gitignore` is not read yet.
 - **View → AI Enabled** turns AI off everywhere. Running requests are cancelled; editing, language features, tasks and debugging carry on unchanged.
 - If the provider is down, the request fails with a reason and **Retry**; nothing else is affected.

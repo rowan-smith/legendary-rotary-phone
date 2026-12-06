@@ -149,7 +149,7 @@ pub enum ProviderKind {
     /// Any server implementing OpenAI Chat Completions streaming.
     OpenAiCompatible,
     /// An OpenAI-compatible server on this machine (Ollama, LM Studio).
-    /// Loopback addresses only; Axiom never starts it.
+    /// Loopback addresses only; Sorite never starts it.
     Local,
 }
 

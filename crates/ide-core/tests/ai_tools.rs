@@ -89,7 +89,26 @@ fn call(
         name: name.into(),
         arguments: args,
     })?;
-    session.start_tool(id, &input, &def.limits, None)
+    let started = session.start_tool(id, &input, &def.limits, None);
+    // Listings and searches run on the scan pool: wait for them here.
+    if matches!(started, Ok(ToolStart::Pending))
+        && matches!(input, ToolInput::ListFiles(_) | ToolInput::SearchText(_))
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            session
+                .ide
+                .wait_for_background(std::time::Duration::from_millis(20));
+            if let Some(result) = session.poll_tool(id) {
+                return result.map(ToolStart::Done);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the scan never finished"
+            );
+        }
+    }
+    started
 }
 
 fn done(result: Result<ToolStart, ide_core::ai::tools::ToolError>) -> String {
@@ -187,12 +206,92 @@ fn reads_lists_and_searches_stay_inside_the_workspace() {
             json!({"folder": "src"}),
         ));
         assert!(!listed.contains("link.rs"), "links are not followed");
+        // A linked folder leading outside (synthetic canary) is refused
+        // for reading, listing and searching.
+        let root = s.ide.workspace().unwrap().root().to_path_buf();
+        std::os::unix::fs::symlink(root.parent().unwrap(), root.join("src/ext")).unwrap();
+        assert!(
+            refused(&mut s, "src/ext/outside.rs")
+                .message
+                .contains("link")
+        );
+        let err = call(
+            &mut s,
+            6,
+            "axiom__list_files__v1",
+            json!({"folder": "src/ext"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ToolErrorKind::Denied);
+        let hits = done(call(
+            &mut s,
+            7,
+            "axiom__search_text__v1",
+            json!({"query": "add outside"}),
+        ));
+        assert!(hits.contains("No matches"), "{hits}");
     }
 
     // Revoking sharing refuses every tool.
     s.ide.set_workspace_sharing(false).unwrap();
     let err = call(&mut s, 5, "axiom__list_files__v1", json!({})).unwrap_err();
     assert_eq!(err.kind, ToolErrorKind::Denied);
+}
+
+#[test]
+fn agent_tools_honour_the_users_ai_exclusions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    fs::create_dir_all(root.join("src/Private")).unwrap();
+    fs::write(root.join("src/lib.rs"), "fn add() {}\n").unwrap();
+    fs::write(
+        root.join("src/Private/keys.rs"),
+        "fn add_private_canary() {}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/cache.SQLITE"), "add sqlite_canary\n").unwrap();
+    let config = dir.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("settings.toml"),
+        "[ai]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nexclude = [\"private/\", \"*.sqlite\"]\n",
+    )
+    .unwrap();
+    let mut ide = Ide::new(IdeOptions::new(ConfigPaths::at(&config)));
+    ide.open_workspace(&root).unwrap();
+    let mut tools = AgentTools::new("m");
+    let mut s = ToolSession {
+        ide: &mut ide,
+        tools: &mut tools,
+    };
+    let listed = done(call(&mut s, 1, "axiom__list_files__v1", json!({})));
+    assert_eq!(
+        listed.lines().collect::<Vec<_>>(),
+        vec!["src/lib.rs"],
+        "{listed}"
+    );
+    let hits = done(call(
+        &mut s,
+        2,
+        "axiom__search_text__v1",
+        json!({"query": "add"}),
+    ));
+    assert!(hits.contains("src/lib.rs:1:"), "{hits}");
+    assert!(!hits.contains("canary"), "{hits}");
+    for path in [
+        "src/private/keys.rs",
+        "src/Private/keys.rs",
+        "src/cache.SQLITE",
+    ] {
+        let err = call(
+            &mut s,
+            3,
+            "axiom__read_range__v1",
+            json!({"path": path, "start_line": 1, "end_line": 1}),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("excluded from AI"), "{path}: {err:?}");
+    }
 }
 
 #[test]

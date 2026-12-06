@@ -542,6 +542,10 @@ pub fn project_root_for(
     max_depth: usize,
     max_entries: usize,
 ) -> PathBuf {
+    // A bare relative name such as `README.md` has the empty path as its
+    // parent, which no folder can be opened at: resolve against the
+    // current directory first.
+    let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
     let parent = file.parent().map(Path::to_path_buf).unwrap_or_default();
     let has_suffix = markers.iter().any(|m| matches!(m, RootMarker::Suffix(_)));
     parent

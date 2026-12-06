@@ -499,7 +499,12 @@ pub fn ignored_reason(relative: &str) -> Option<&'static str> {
         .filter(|p| !p.is_empty())
         .collect();
     let (name, dirs) = parts.split_last()?;
-    if dirs.iter().any(|d| IGNORED_DIRS.contains(d)) {
+    // Case-insensitive: `Target` and `.GIT` name the same folder on Windows
+    // and macOS, and excluding a little more elsewhere is the safe side.
+    if dirs
+        .iter()
+        .any(|d| IGNORED_DIRS.iter().any(|i| i.eq_ignore_ascii_case(d)))
+    {
         return Some("version-control, build or dependency folder");
     }
     let lower = name.to_ascii_lowercase();
@@ -533,6 +538,91 @@ pub fn ignored_reason(relative: &str) -> Option<&'static str> {
         || lower.starts_with("secrets.")
         || lower.starts_with("secret.");
     secret.then_some("file that typically holds secrets")
+}
+
+/// The first of the user's AI exclusion patterns (`[ai] exclude`) that
+/// matches a workspace-relative path, if any.
+///
+/// A small, predictable subset of ignore-file syntax, matched
+/// case-insensitively on every platform:
+/// - a pattern without `/` (other than a trailing one) matches any single
+///   folder or file name in the path, so `private` or `*.sqlite` excludes
+///   it wherever it appears;
+/// - a pattern with `/` is anchored at the workspace root and matches that
+///   path and everything below it (`docs/internal`, `/data/**/raw`);
+/// - `*` matches within one name, `?` one character, `**` any number of
+///   folders. A trailing `/` is accepted and ignored. Negation (`!`) is
+///   not supported; such a pattern matches nothing.
+pub fn excluded_by<'a>(patterns: &'a [String], relative: &str) -> Option<&'a str> {
+    let parts: Vec<String> = relative
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty() && *p != ".")
+        .map(str::to_lowercase)
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    patterns
+        .iter()
+        .find(|pattern| exclusion_matches(pattern, &parts))
+        .map(String::as_str)
+}
+
+fn exclusion_matches(pattern: &str, parts: &[String]) -> bool {
+    let pattern = pattern.trim().trim_end_matches('/').to_lowercase();
+    if pattern.is_empty() || pattern.starts_with('!') || pattern.starts_with('#') {
+        return false;
+    }
+    let anchored = pattern.contains('/');
+    let segments: Vec<&str> = pattern
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    if anchored {
+        prefix_matches(&segments, parts)
+    } else {
+        parts.iter().any(|part| name_matches(segments[0], part))
+    }
+}
+
+/// Whether `segments` match a leading run of `parts`.
+fn prefix_matches(segments: &[&str], parts: &[String]) -> bool {
+    match segments.split_first() {
+        None => true,
+        Some((&"**", rest)) => (0..=parts.len()).any(|skip| prefix_matches(rest, &parts[skip..])),
+        Some((first, rest)) => parts
+            .split_first()
+            .is_some_and(|(part, more)| name_matches(first, part) && prefix_matches(rest, more)),
+    }
+}
+
+/// `*` and `?` wildcards within one name.
+fn name_matches(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    // Classic two-pointer match with backtracking to the last `*`.
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
 }
 
 /// Key names whose assigned literal values are replaced.
@@ -631,6 +721,25 @@ fn redact_line(line: &str) -> (String, usize) {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '"' | '\'' | ' ' | '\t'))
     {
+        // A typed declaration (`PASSWORD: &str = "..."`, `token: String =
+        // ...`): the value follows the `=` after the type.
+        let mut sep = sep;
+        if line[sep..].starts_with(':') {
+            let after = &line[sep + 1..];
+            if let Some(eq) = after.find('=')
+                && !after[..eq].trim().is_empty()
+                && !after[..eq].trim_start().starts_with(['"', '\''])
+                && after[..eq].chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(
+                            c,
+                            ' ' | '\t' | '&' | '\'' | '<' | '>' | ':' | '_' | '[' | ']'
+                        )
+                })
+            {
+                sep += 1 + eq;
+            }
+        }
         let value_start = sep + 1 + (line[sep + 1..].len() - line[sep + 1..].trim_start().len());
         let rest = &line[value_start..];
         if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
@@ -724,6 +833,66 @@ mod tests {
         ] {
             assert_eq!(ignored_reason(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn typed_declarations_are_redacted() {
+        for line in [
+            "pub const PASSWORD: &str = \"hunter2-synthetic\";",
+            "let api_key: String = \"sk-synthetic-value\".into();",
+            "static TOKEN: &'static str = \"abc123synthetic\";",
+        ] {
+            let (out, n) = redact(line);
+            assert_eq!(n, 1, "{line} -> {out}");
+            assert!(!out.contains("synthetic"), "{out}");
+        }
+        // Code, not values.
+        assert_eq!(redact("fn token(&self) -> Token { todo!() }").1, 0);
+        assert_eq!(redact("let password: Secret = read_password();").1, 0);
+    }
+
+    #[test]
+    fn ignored_folders_match_regardless_of_case() {
+        for path in [
+            "Target/debug/x.rs",
+            ".GIT/config",
+            "Node_Modules/a/b.js",
+            "OBJ/x.cs",
+        ] {
+            assert!(ignored_reason(path).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn user_exclusions() {
+        let patterns: Vec<String> = [
+            "private",
+            "*.sqlite",
+            "docs/internal/",
+            "/data/**/raw",
+            "!keep",
+            "",
+            "cfg?.toml",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let excluded = |p: &str| excluded_by(&patterns, p);
+        assert_eq!(excluded("src/private/a.rs"), Some("private"));
+        assert_eq!(excluded("PRIVATE"), Some("private"));
+        assert_eq!(excluded("x/Store.SQLite"), Some("*.sqlite"));
+        assert_eq!(excluded("docs/internal"), Some("docs/internal/"));
+        assert_eq!(excluded("Docs\\Internal\\plan.md"), Some("docs/internal/"));
+        assert_eq!(excluded("data/raw/x.csv"), Some("/data/**/raw"));
+        assert_eq!(excluded("data/a/b/raw/x.csv"), Some("/data/**/raw"));
+        assert_eq!(excluded("cfg1.toml"), Some("cfg?.toml"));
+        // Anchored patterns do not match deeper copies; names must match whole.
+        assert_eq!(excluded("src/docs/internal/x"), None);
+        assert_eq!(excluded("src/privateer.rs"), None);
+        assert_eq!(excluded("keep"), None);
+        assert_eq!(excluded("cfg10.toml"), None);
+        assert_eq!(excluded(""), None);
+        assert_eq!(excluded_by(&[], "anything"), None);
     }
 
     #[test]

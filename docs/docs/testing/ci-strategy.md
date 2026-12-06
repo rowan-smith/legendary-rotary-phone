@@ -78,9 +78,10 @@ flowchart LR
   P --> L[Rust Linux]
   P --> O[macOS / Windows]
   P --> R[Real toolchains]
+  P --> N[.NET SDK 10 / 11]
   P --> D[Licences and advisories]
   P --> W[Docs build]
-  L & O & R & D & W --> C{CI result}
+  L & O & R & N & D & W --> C{CI result}
 ```
 
 | Event | Tier | What runs |
@@ -90,9 +91,17 @@ flowchart LR
 | Draft PR from a fork | fast | As a branch push |
 | Ready PR (opened, synchronize, reopened, ready for review) and merge queue | deep | Every test target of the affected packages, on the merge result; desktop smoke launch; macOS and Windows build of all targets; dependency audit |
 | Push to `main` | main | Fast tests on affected packages, desktop smoke launch. The docs workflow publishes the site |
-| Weekly schedule, or manual run with `tier=extended` | extended | Everything: all packages, timing-sensitive suites repeated four times, full test suites on macOS and Windows, opt-in tests against real rust-analyzer, dependency audit, docs build |
+| Weekly schedule, or manual run with `tier=extended` | extended | Everything: all packages, timing-sensitive suites repeated four times, full test suites on macOS and Windows, opt-in tests against real tools on Linux (rust-analyzer, csharp-ls, Pyright, lldb-dap, debugpy, netcoredbg), `dotnet_real` once per pinned .NET SDK (10 and 11), dependency audit, docs build |
 
 A manual run can pick `fast`, `deep` or `extended`. It always covers every package.
+
+### Real tools on macOS and Windows (manual)
+
+The **Real tools (macOS / Windows, manual)** jobs run only in a manual run of `ci.yml` with `real_tools_other_os` ticked. It installs the same pinned tool versions where the platform has a package, runs the opt-in real-tool tests one step at a time, and launches the desktop app on the runner's own display. It is not part of **CI result** and uses no secrets: a failure is evidence to record, not a gate. Debug adapters without a package for the platform are not attempted (netcoredbg on arm64 macOS, lldb-dap on Windows), and the job says so in its steps.
+
+### Hosted AI providers
+
+CI never calls a hosted model. Adapter tests use local fixture servers. To smoke-test a real provider, configure it in Sorite with your own key on your own machine and use the AI panel; do not add keys to the repository or to CI.
 
 ### How packages are selected
 
